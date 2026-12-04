@@ -95,6 +95,11 @@ int main() {
           "a layer's ffn down row alone as Q8_0 counts");
     check(!NativeDense::gguf_carries_q8_hc({make(tmp.path, "inj_q8.gguf", {t("blk.0.hc_attn_inject.weight", kQ8)})}),
           "a Q8_0 inject row alone does not (the inject rows are not what the switch reads from the file)");
+    check(NativeDense::gguf_carries_q8_hc({make(tmp.path, "merged_hc.gguf", {t("blk.0.hc_attn_down_inject.weight", kQ8)})}),
+          "a Q8_0 merged hc_attn_down_inject row on a trunk layer counts");
+    const std::string mtp_hc = "blk." + std::to_string(strata::core::kCompiledGeometry.n_layers) + ".hc_attn_down_inject.weight";
+    check(!NativeDense::gguf_carries_q8_hc({make(tmp.path, "mtp_hc.gguf", {t(mtp_hc, kQ8)})}),
+          "a Q8_0 merged hc_attn_down_inject row on an MTP layer is skipped");
     check(!NativeDense::gguf_carries_q8_hc({make(tmp.path, "inj_f32.gguf", {t("blk.0.hc_attn_inject.weight", kF32)})}),
           "an F32 inject row alone does not");
     check(!NativeDense::gguf_carries_q8_hc({make(tmp.path, "plain.gguf", {t("blk.0.attn_qkv.weight", kQ8)})}),

@@ -860,8 +860,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     if (arch->s != "qwen4exp") return "architecture is '" + arch->s + "', this engine requires 'qwen4exp'";
     const std::string p = "qwen4exp.";
     std::string err;
-    // an integer key into `out`: present and positive, or absent and not `required`
-    auto read_int = [&](const char* key, int64_t& out, bool required) {
+    // an integer key into `out`: present and positive (or non-negative when `allow_zero`), or absent and not `required`
+    auto read_int = [&](const char* key, int64_t& out, bool required, bool allow_zero = false) {
         const MetaValue* v = f.get(p + key);
         if (!v) {
             if (required) err = "missing " + p + key;
@@ -871,8 +871,13 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
             err = p + key + " is not an integer";
             return false;
         }
-        if ((int64_t) v->u <= 0) {
-            err = p + key + " = " + std::to_string((int64_t) v->u) + ", it must be positive";
+        if (v->type == MetaType::U64 && v->u > (uint64_t) INT64_MAX) {
+            err = p + key + " = " + std::to_string(v->u) + " overflows int64_t";
+            return false;
+        }
+        if ((int64_t) v->u < (allow_zero ? 0 : 1)) {
+            err = p + key + " = " + std::to_string((int64_t) v->u) +
+                  (allow_zero ? ", it must be non-negative" : ", it must be positive");
             return false;
         }
         out = (int64_t) v->u;
@@ -907,6 +912,14 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     };
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
+
+    int64_t n_mtp = 0;
+    if (!read_int("nextn_predict_layers", n_mtp, false, /*allow_zero=*/true)) return err;
+    if (n_mtp >= g.n_layers)
+        return p + "nextn_predict_layers = " + std::to_string(n_mtp) +
+               " is not smaller than block_count = " + std::to_string(g.n_layers);
+    g.n_mtp_layers = n_mtp;
+    g.n_layers -= n_mtp;
 
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
@@ -945,14 +958,18 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        const uint64_t total_layers = (uint64_t) (g.n_layers + g.n_mtp_layers);
+        if (v->type != MetaType::ARRAY ||
+            (v->count != (uint64_t) g.n_layers && v->count != total_layers) ||
+            v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
-                   " layers";
+                   " layers" +
+                   (g.n_mtp_layers > 0 ? " (or " + std::to_string(total_layers) + " with MTP)" : "");
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
         bool given = false;
-        for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
+        for (size_t l = 0; l < v->items.size() && !given; ++l) given = v->items[l].u != 0;
         if (!given) {
             static bool said = false;   // the guard runs several times in one process: one line
             if (!said) {
@@ -972,6 +989,14 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
                        std::to_string(l) + (core::is_qsa_layer(g, l) ? " full attention" : " linear attention") +
                        (block && r ? " (and the other full-attention layers pool " + std::to_string(block) + ")" : "");
             if (r) block = r;
+        }
+        for (int64_t l = g.n_layers; l < (int64_t) v->count; ++l) {
+            const int64_t r = (int64_t) v->items[(size_t) l].u;
+            if (r <= 0 || (block && r != block))
+                return p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
+                       ", expected a positive pooling block" +
+                       (block ? " (" + std::to_string(block) + ")" : "") + " for MTP layer";
+            if (!block) block = r;
         }
         if (block) g.idx_block = block;
     }

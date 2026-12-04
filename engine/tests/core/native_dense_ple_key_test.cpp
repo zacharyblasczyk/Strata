@@ -10,6 +10,7 @@
 // Synthetic files at small dimensions; needs a CUDA device for the arena (exits 77 without one).
 #include "gguf_fixture.hpp"
 
+#include "strata/core/family_layout.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/weights.hpp"
 
@@ -52,10 +53,18 @@ const char* QKV = "blk.0.attn_qkv.weight";
 constexpr uint64_t NE0 = 256, NE1 = 4;
 
 std::vector<fixture::Kv> arch_keys() {
-    return {fixture::str("general.architecture", "qwen4exp"), fixture::u32("qwen4exp.block_count", 48),
-            fixture::u32("qwen4exp.embedding_length", 2560), fixture::u32("qwen4exp.expert_count", 512),
-            fixture::u32("qwen4exp.expert_used_count", 10), fixture::u32("qwen4exp.attention.head_count", 24),
-            fixture::u32("qwen4exp.attention.head_count_kv", 2)};
+    const auto& c = strata::core::kCompiledGeometry;
+    return {fixture::str("general.architecture", "qwen4exp"),
+            fixture::u32("qwen4exp.block_count", (uint64_t) c.n_layers),
+            fixture::u32("qwen4exp.embedding_length", (uint64_t) c.n_embd),
+            fixture::u32("qwen4exp.expert_count", (uint64_t) c.n_expert),
+            fixture::u32("qwen4exp.expert_used_count", (uint64_t) c.n_expert_used),
+            fixture::u32("qwen4exp.expert_feed_forward_length", (uint64_t) c.n_ff),
+            fixture::u32("qwen4exp.attention.head_count", (uint64_t) c.n_head),
+            fixture::u32("qwen4exp.attention.head_count_kv", (uint64_t) c.n_head_kv),
+            fixture::u32("qwen4exp.ssm.time_step_rank", (uint64_t) c.ssm_v_heads),
+            fixture::u32("qwen4exp.ssm.inner_size", (uint64_t) c.ssm_value_dim),
+            fixture::u32("qwen4exp.hyper_connection.low_rank", (uint64_t) c.hc_lr)};
 }
 
 // A shape-only quantized row (what iq_pack writes for a tensor the GGUF serves) and, with `bf16_key`, the key as a

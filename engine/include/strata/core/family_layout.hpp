@@ -60,8 +60,8 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     num("ssm.inner_size", g.ssm_value_dim);
     num("full_attention_interval", g.qsa_interval);
     g.head_dim = key_length;
+    num("nextn_predict_layers", g.n_mtp_layers);
     if (family == strata::ModelFamily::Qwen35Moe) {
-        num("nextn_predict_layers", g.n_mtp_layers);
         // #6522: Ollama/llama.cpp GGUFs may encode attention.head_count_kv (and head_count) as a per-layer array
         // (e.g. [0,0,0,2] x 10); resolve via the shared helper so we never fall back to entry 0 or defaults.
         std::string per_err = strata::read_qwen35moe_layer_int(meta, "qwen35moe.attention.head_count", block_count,
@@ -89,7 +89,7 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         err = buf;
         return false;
     };
-    if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || g.n_expert <= 0 ||
+    if (g.n_mtp_layers < 0 || g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || g.n_expert <= 0 ||
         top_k <= 0 || top_k > g.n_expert || g.n_ff <= 0 || g.ssm_state_size <= 0 || g.ssm_k_heads <= 0 ||
         g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
         return bad("a geometry key is zero or out of range");
@@ -132,7 +132,6 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-        {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
     };
     for (const F& f : fields)
         if (f.got != f.want) {
@@ -141,6 +140,12 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
                           (long long) f.got, (long long) f.want);
             return buf;
         }
+    if (g.family != strata::ModelFamily::Qwen4Exp && g.n_mtp_layers != c.n_mtp_layers) {
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "the in-file MTP layers is %lld, this engine's kernels are built for %lld",
+                      (long long) g.n_mtp_layers, (long long) c.n_mtp_layers);
+        return buf;
+    }
     return {};
 }
 
@@ -207,7 +212,7 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         add("attn_output.weight", {g.n_head * g.head_dim, N});
         add("attn_q_norm.weight", {g.head_dim});
         add("attn_k_norm.weight", {g.head_dim});
-        if (g.has_indexer() && kind == LayerKind::Attention) {
+        if (g.has_indexer()) {
             // `q_proj` is the QUERY count, `k_proj` the KEY width (round 194: they are different numbers)
             add("indexer.q_proj.weight", {N, g.idx_q_heads * g.idx_key_dim});
             add("indexer.k_proj.weight", {N, g.idx_key_dim});
@@ -219,8 +224,16 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         // the GGUF-native MTP block: eh_proj over concat(enorm(embedding), hnorm(hidden))
         add("nextn.eh_proj.weight", {2 * N, N});
         add("nextn.enorm.weight", {N});
-        add("nextn.hnorm.weight", {N});
-        add("nextn.shared_head_norm.weight", {N});
+        if (g.has_hyper_connections()) {
+            const int64_t H = g.hc_dim();
+            add("nextn.hnorm.weight", {H});
+            add("nextn.hc_head_norm.weight", {H});
+            add("nextn.hc_head_down.weight", {H, g.hc_lr});
+            add("nextn.hc_head_up.weight", {g.hc_lr, H});
+        } else {
+            add("nextn.hnorm.weight", {N});
+            add("nextn.shared_head_norm.weight", {N});
+        }
     }
     return t;
 }
@@ -275,9 +288,38 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
     };
     for (const TensorWant& w : global_tensors(g))
         if (!check(w.name, w.shape)) return false;
-    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
-        for (const TensorWant& w : layer_tensors(g, l))
-            if (!check("blk." + std::to_string(l) + "." + w.name, w.shape)) return false;
+    struct MergedPair {
+        const char* first;
+        const char* second;
+        const char* merged;
+        std::vector<int64_t> merged_shape;
+    };
+    const std::vector<MergedPair> merged_pairs = {
+        {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_attn_down_inject.weight", {g.hc_dim(), g.hc_lr + g.hc}},
+        {"hc_ffn_down.weight", "hc_ffn_inject.weight", "hc_ffn_down_inject.weight", {g.hc_dim(), g.hc_lr + g.hc}},
+        {"ssm_beta.weight", "ssm_alpha.weight", "ssm_beta_alpha.weight", {g.n_embd, 2 * g.ssm_v_heads}},
+        {"attn_qkv.weight", "attn_gate.weight", "attn_qkv_gate.weight", {g.n_embd, g.ssm_conv_channels + g.ssm_value_dim}},
+    };
+    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l) {
+        const std::string blk = "blk." + std::to_string(l) + ".";
+        for (const TensorWant& w : layer_tensors(g, l)) {
+            const MergedPair* pair = nullptr;
+            for (const MergedPair& mp : merged_pairs)
+                if (w.name == mp.first || w.name == mp.second) { pair = &mp; break; }
+            if (pair && m.find(blk + pair->merged)) {
+                const bool has_first = m.find(blk + pair->first) != nullptr;
+                const bool has_second = m.find(blk + pair->second) != nullptr;
+                if (has_first || has_second) {
+                    err = "mixed merged and split tensors in " + blk + ": " + pair->merged + " with " +
+                          (has_first ? pair->first : pair->second);
+                    return false;
+                }
+                if (w.name == pair->first && !check(blk + pair->merged, pair->merged_shape)) return false;
+                continue;
+            }
+            if (!check(blk + w.name, w.shape)) return false;
+        }
+    }
     if (layout_table_complete(g)) {
         for (size_t s = 0; s < m.size(); ++s)
             for (const strata::TensorInfo& t : m.shard(s).tensors())

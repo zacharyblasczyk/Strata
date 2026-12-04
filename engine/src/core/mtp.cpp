@@ -210,7 +210,7 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     if (rt_dir.empty()) return base_mib;
     uint64_t exp_bytes = 0;
     if (!file_size_bytes(rt_dir + "/experts.bin", exp_bytes)) return base_mib;
-    const uint64_t s2_bytes = 512ull * strata::kernels::cpu::BLOB;
+    const uint64_t s2_bytes = (uint64_t) strata::core::kCompiledGeometry.n_expert * strata::kernels::cpu::BLOB;
     if (exp_bytes <= s2_bytes) return base_mib;
     const uint64_t extra_mib = ((exp_bytes - s2_bytes) + (1ull << 20) - 1ull) >> 20;
     return base_mib + (int64_t) extra_mib;
@@ -566,7 +566,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         mixed_ = b.take<float>(T * N); inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); bo_ = b.take<float>(T * N);
         xn_ = b.take<float>(T * HC * N);
-        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) (NH * HD), 8));
+        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) std::max(N, NH * HD), 8));
         qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
@@ -1228,7 +1228,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         // ---- the attention hyper-connection
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_attn = false;
-        {
+        if (fused_gr_supported(g.n_embd, g.hc, g.hc_lr)) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
@@ -1241,6 +1241,15 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
+        } else {
+            const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+            for (int t = 0; t < T; ++t) {
+                gr_read(R_ + (size_t) t * HC * N, f32("attn_hyper_connection.hc_norm.weight"),
+                        bf16("attn_hyper_connection.input_mix_weight_down.weight"),
+                        bf16("attn_hyper_connection.input_mix_weight_up.weight"),
+                        bf16("attn_hyper_connection.block_inject_weight.weight"),
+                        EPS, gs, own_gr_, mixed_ + t * N, inj_ + t * HC, cs);
+            }
         }
         g_mp.stamp(3, cs);
         // ---- attention: K/V into the layer's own cache
@@ -1354,9 +1363,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
         g_mp.stamp(7, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
+        const bool use_fused_gr = fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_mlp = false;
-        {
+        if (use_fused_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
@@ -1370,6 +1380,15 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_mlp = fused_gr_read_multi(fa, T, xn_, cs);
+        } else {
+            gr_write_multi(R_, bo_, inj_, gs, R_, T, cs);
+            for (int t = 0; t < T; ++t) {
+                gr_read(R_ + (size_t) t * HC * N, f32("mlp_hyper_connection.hc_norm.weight"),
+                        bf16("mlp_hyper_connection.input_mix_weight_down.weight"),
+                        bf16("mlp_hyper_connection.input_mix_weight_up.weight"),
+                        bf16("mlp_hyper_connection.block_inject_weight.weight"),
+                        EPS, gs, own_gr_, mixed_ + t * N, inj2_ + t * HC, cs);
+            }
         }
         g_mp.stamp(8, cs);
         // ---- MoE: router, the 512 resident experts, the shared expert (on a branch beside them on CUDA), the
@@ -1382,11 +1401,12 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (q8_mlp && T == 1) nsw.x_q8_1 = xq_;
         const SForm none{};
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
-        static const bool fuse_head_gr = [] {
+        static const bool fuse_head_gr_env = [] {
             const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
             return v != nullptr && std::atoi(v) != 0;
         }();
-        const bool head_mix_multi_on = mtp_head_mix_multi_on();
+        const bool fuse_head_gr = fuse_head_gr_env && use_fused_gr;
+        const bool head_mix_multi_on = mtp_head_mix_multi_on() && use_fused_gr;
         // the shared expert only reads mixed_ / xq_ and writes shared_: a branch beside the router and the routed
         // experts, joined before the combine (CUDA; HIP keeps one stream: STRATA_MTP_SHARED_BRANCH=0 does too)
         static const bool branch_on = [] {
@@ -2386,7 +2406,7 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_attn = false;
-        {
+        if (fused_gr_supported(g.n_embd, g.hc, g.hc_lr)) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
@@ -2399,6 +2419,15 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
+        } else {
+            const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+            for (int t = 0; t < T; ++t) {
+                gr_read(R_ + (size_t) t * HC * N, f32("attn_hyper_connection.hc_norm.weight"),
+                        bf16("attn_hyper_connection.input_mix_weight_down.weight"),
+                        bf16("attn_hyper_connection.input_mix_weight_up.weight"),
+                        bf16("attn_hyper_connection.block_inject_weight.weight"),
+                        EPS, gs, own_gr_, mixed_ + t * N, inj_ + t * HC, cs);
+            }
         }
         if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
         native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
@@ -2504,9 +2533,10 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
 
         // ---- MLP hyper-connection (attention residual write folded in)
+        const bool use_fused_gr = fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_mlp = false;
-        {
+        if (use_fused_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
@@ -2520,6 +2550,15 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_mlp = fused_gr_read_multi(fa, T, xn_, cs);
+        } else {
+            gr_write_multi(R_, bo_, inj_, gs, R_, T, cs);
+            for (int t = 0; t < T; ++t) {
+                gr_read(R_ + (size_t) t * HC * N, f32("mlp_hyper_connection.hc_norm.weight"),
+                        bf16("mlp_hyper_connection.input_mix_weight_down.weight"),
+                        bf16("mlp_hyper_connection.input_mix_weight_up.weight"),
+                        bf16("mlp_hyper_connection.block_inject_weight.weight"),
+                        EPS, gs, own_gr_, mixed_ + t * N, inj2_ + t * HC, cs);
+            }
         }
 
         // ---- MoE: batched shared expert on side_ + batched router + grouped 512 resident experts across all T*K entries
@@ -2529,11 +2568,12 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         nsw.down_data = wq("mlp.shared_expert.down_proj.weight", nsw.down_type);
         nsw.q8_1 = xq_;
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
-        static const bool fuse_head_gr = [] {
+        static const bool fuse_head_gr_env = [] {
             const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
             return v != nullptr && std::atoi(v) != 0;
         }();
-        const bool head_mix_multi_on = mtp_head_mix_multi_on();
+        const bool fuse_head_gr = fuse_head_gr_env && use_fused_gr;
+        const bool head_mix_multi_on = mtp_head_mix_multi_on() && use_fused_gr;
         static const bool branch_on = [] {
 #if defined(STRATA_USE_HIP)
             return false;
@@ -2576,11 +2616,19 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                     router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
             }
         }
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
-                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-        quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
-                       hit_xs_, hit_scratch_, parts_, cs);
+        if (native_experts_) {
+            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
+                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
+            native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
+                                  (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
+        } else {
+            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+                           hit_xs_, hit_scratch_, parts_, cs);
+        }
         if (use_branch) {
             if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) {
                 err = "mtp batch: shared expert join wait failed";
