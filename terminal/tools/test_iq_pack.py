@@ -800,5 +800,172 @@ class NativeExpertsV5Tests(unittest.TestCase):
             self.assertFalse((out / "hadamard.txt").exists())
 
 
+class UpstreamQwen4ExpTests(unittest.TestCase):
+    """Upstream llama.cpp #33626 qwen4exp GGUFs: merged tensors, dynamic n_expert, and MTP layer skip."""
+    setUpClass = require_gguf_py(unittest.TestCase)
+
+    @staticmethod
+    def _bf16_arr(dense_bytes, row):
+        off, length = int(row[3]), int(row[4])
+        raw = np.frombuffer(dense_bytes[off:off + length], dtype="<u2")
+        return (raw.astype(np.uint32) << 16).view(np.float32)
+
+    @staticmethod
+    def _write_upstream_gguf(path, tensors, block_count=41, nextn=1, n_expert=256,
+                             hc=4, hc_lr=8, ssm_state=8, ssm_k=2, ssm_v=4):
+        writer = GGUFWriter(path, "qwen4exp")
+        writer.add_uint32("qwen4exp.block_count", block_count)
+        writer.add_uint32("qwen4exp.nextn_predict_layers", nextn)
+        writer.add_uint32("qwen4exp.expert_count", n_expert)
+        writer.add_uint32("qwen4exp.hyper_connection.count", hc)
+        writer.add_uint32("qwen4exp.hyper_connection.low_rank", hc_lr)
+        writer.add_uint32("qwen4exp.ssm.state_size", ssm_state)
+        writer.add_uint32("qwen4exp.ssm.group_count", ssm_k)
+        writer.add_uint32("qwen4exp.ssm.time_step_rank", ssm_v)
+        writer.add_uint32("qwen4exp.ssm.inner_size", ssm_state * ssm_v)
+        for name, values, kind in tensors:
+            writer.add_tensor(name, quants.quantize(values, kind), raw_dtype=kind)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+
+    def test_merged_tensors_split_order_and_blk40_skip(self):
+        # block_count=41, nextn_predict_layers=1 -> n_trunk=40; blk.40.* must be skipped
+        # GGUF shape [ne0, ne1] corresponds to numpy shape (ne1, ne0)
+        hc, hc_lr = 4, 8
+        ssm_state, ssm_k, ssm_v = 8, 2, 4
+        value_dim = ssm_state * ssm_v          # 32
+        conv_dim = 2 * ssm_state * ssm_k + value_dim  # 64
+        ne0 = 64
+
+        hc_attn = np.vstack([
+            np.full((hc_lr, ne0), 0.25, dtype=np.float32),
+            np.full((hc, ne0), -0.75, dtype=np.float32),
+        ])
+        hc_ffn = np.vstack([
+            np.full((hc_lr, ne0), 0.5, dtype=np.float32),
+            np.full((hc, ne0), -0.25, dtype=np.float32),
+        ])
+        # CRITICAL ORDER: [:ssm_v] = ssm_beta, [ssm_v:] = ssm_alpha
+        beta_alpha = np.vstack([
+            np.full((ssm_v, ne0), 1.0, dtype=np.float32),
+            np.full((ssm_v, ne0), -2.0, dtype=np.float32),
+        ])
+        qkv_gate = np.zeros((conv_dim + value_dim, ne0), dtype=np.float32)
+        mtp_tensor = np.ones((4, ne0), dtype=np.float32)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            source = root / "qwen4.gguf"
+            self._write_upstream_gguf(source, [
+                ("blk.0.hc_attn_down_inject.weight", hc_attn, Q.Q8_0),
+                ("blk.0.hc_ffn_down_inject.weight", hc_ffn, Q.Q8_0),
+                ("blk.0.ssm_beta_alpha.weight", beta_alpha, Q.Q8_0),
+                ("blk.0.attn_qkv_gate.weight", qkv_gate, Q.Q8_0),
+                ("blk.40.attn_q.weight", mtp_tensor, Q.Q8_0),
+                ("blk.40.nextn.eh_proj.weight", mtp_tensor, Q.Q8_0),
+                ("blk.40.hc_attn_down_inject.weight", hc_attn, Q.Q8_0),
+            ])
+            model = iq_pack.Model(source)
+
+            # Without --compat-bf16, quantized merged HC/SSM tensors are refused cleanly
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(iq_pack.index_standalone(source, root, model, compat_bf16=False), 1)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(iq_pack.index_standalone(source, root, model, compat_bf16=True), 0)
+
+            _, rows = iq_pack.read_index(root / "index.txt")
+            dense = (root / "dense.bin").read_bytes()
+
+            # blk.40.* must be skipped completely
+            self.assertFalse(any(k.startswith("blk.40.") for k in rows), f"unexpected MTP rows: {list(rows)}")
+
+            # attn_qkv_gate emits two shape-only native entries
+            self.assertEqual(rows["blk.0.attn_qkv.weight"][2], "0")
+            self.assertEqual(rows["blk.0.attn_qkv.weight"][7:9], [str(ne0), str(conv_dim)])
+            self.assertEqual(rows["blk.0.attn_gate.weight"][2], "0")
+            self.assertEqual(rows["blk.0.attn_gate.weight"][7:9], [str(ne0), str(value_dim)])
+
+            # ssm_beta_alpha splits [:ssm_v] -> ssm_beta (+1.0), [ssm_v:] -> ssm_alpha (-2.0)
+            self.assertEqual(rows["blk.0.ssm_beta.weight"][7:9], [str(ne0), str(ssm_v)])
+            self.assertEqual(rows["blk.0.ssm_alpha.weight"][7:9], [str(ne0), str(ssm_v)])
+            np.testing.assert_allclose(self._bf16_arr(dense, rows["blk.0.ssm_beta.weight"]), 1.0, atol=0.02)
+            np.testing.assert_allclose(self._bf16_arr(dense, rows["blk.0.ssm_alpha.weight"]), -2.0, atol=0.02)
+
+            # hc_*_down_inject splits [:hc_lr] -> down, [hc_lr:] -> inject
+            self.assertEqual(rows["blk.0.hc_attn_down.weight"][7:9], [str(ne0), str(hc_lr)])
+            self.assertEqual(rows["blk.0.hc_attn_inject.weight"][7:9], [str(ne0), str(hc)])
+            np.testing.assert_allclose(self._bf16_arr(dense, rows["blk.0.hc_attn_down.weight"]), 0.25, atol=0.02)
+            np.testing.assert_allclose(self._bf16_arr(dense, rows["blk.0.hc_attn_inject.weight"]), -0.75, atol=0.02)
+            np.testing.assert_allclose(self._bf16_arr(dense, rows["blk.0.hc_ffn_down.weight"]), 0.5, atol=0.02)
+            np.testing.assert_allclose(self._bf16_arr(dense, rows["blk.0.hc_ffn_inject.weight"]), -0.25, atol=0.02)
+
+            conv = json.loads((root / "conversions.json").read_text(encoding="utf-8"))
+            conv_names = {entry["name"] for entry in conv["tensors"]}
+            self.assertEqual(conv_names, {
+                "blk.0.hc_attn_down.weight", "blk.0.hc_attn_inject.weight",
+                "blk.0.hc_ffn_down.weight", "blk.0.hc_ffn_inject.weight",
+                "blk.0.ssm_beta.weight", "blk.0.ssm_alpha.weight",
+            })
+
+    def test_expert_layout_n_expert_256_and_skips_mtp_block(self):
+        # block_count=3, nextn=1 -> trunk blocks 0, 1; blk.2 is MTP and skipped by expert_layout
+        n_expert = 256
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            source = root / "qwen4_256.gguf"
+            tensors = []
+            for l in (0, 1, 2):
+                tensors.append((f"blk.{l}.ffn_gate_inp.weight", np.ones((n_expert, 32), dtype=np.float32), Q.BF16))
+                for r in ("gate", "up", "down"):
+                    tensors.append((f"blk.{l}.ffn_{r}_exps.weight",
+                                    np.ones((n_expert, 2, 32), dtype=np.float32), Q.Q8_0))
+            self._write_upstream_gguf(source, tensors, block_count=3, nextn=1, n_expert=n_expert)
+            model = iq_pack.Model(source)
+            got = iq_pack.expert_layout(model, source)
+            self.assertIsInstance(got, tuple, f"unexpected error: {got}")
+            layout, text, got_experts, _ = got
+            self.assertEqual(got_experts, 256)
+            self.assertEqual(len(layout), 2)
+            self.assertEqual([r[0] for r in layout], [0, 1])
+            self.assertIn("n_expert 256", text)
+
+
+    def test_blk_layer_rejects_negative_and_non_digits(self):
+        self.assertEqual(iq_pack.blk_layer("blk.0.attn_qkv.weight"), 0)
+        self.assertIsNone(iq_pack.blk_layer("blk.-1.attn_qkv.weight"))
+        self.assertIsNone(iq_pack.blk_layer("blk.+1.attn_qkv.weight"))
+        self.assertIsNone(iq_pack.blk_layer("blk..attn_qkv.weight"))
+
+    def test_base_rejected_on_merged_qwen4_gguf(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            root = Path(td)
+            gguf_path = root / "model.gguf"
+            self._write_upstream_gguf(
+                gguf_path,
+                [
+                    ("blk.0.attn_qkv_gate.weight", np.zeros((96, 64), dtype=np.float32), Q.Q8_0),
+                    ("blk.0.ffn_gate_inp.weight", np.ones((8, 32), dtype=np.float32), Q.BF16),
+                    ("blk.0.ffn_gate_exps.weight", np.ones((8, 32, 32), dtype=np.float32), Q.Q8_0),
+                    ("blk.0.ffn_up_exps.weight", np.ones((8, 32, 32), dtype=np.float32), Q.Q8_0),
+                    ("blk.0.ffn_down_exps.weight", np.ones((8, 32, 32), dtype=np.float32), Q.Q8_0),
+                ],
+                block_count=2, nextn=1, n_expert=8,
+            )
+            base_dir = root / "base"
+            out_dir = root / "out"
+            base_dir.mkdir()
+            (base_dir / "manifest.json").write_text(json.dumps({"source": {"shard1": str(gguf_path)}}), encoding="utf-8")
+            (base_dir / "index.txt").write_text("# align 64 pool 0 tensors 0\n", encoding="utf-8")
+            buf = io.StringIO()
+            with patch.object(sys, "argv", ["iq_pack.py", "--gguf", str(gguf_path), "--out", str(out_dir), "--base", str(base_dir)]), \
+                 contextlib.redirect_stdout(buf):
+                rc = iq_pack.main()
+            self.assertEqual(rc, 1)
+            self.assertIn("--base does not support", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

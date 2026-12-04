@@ -13,6 +13,7 @@
 
 #include "strata/core/family_layout.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -75,9 +76,10 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
                           fixture::u32(p + "ssm.time_step_rank", d.v_heads),
                           fixture::u32(p + "ssm.inner_size", d.inner),
                           fixture::u32(p + "full_attention_interval", d.interval)};
-    if (std::string(arch) == "qwen35moe") {
+    if (d.nextn > 0 || std::string(arch) == "qwen35moe") {
         kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
-    } else {
+    }
+    if (std::string(arch) != "qwen35moe") {
         kv.push_back(fixture::u32(p + "hyper_connection.count", d.hc));
         kv.push_back(fixture::u32(p + "hyper_connection.low_rank", d.hc_lr));
         kv.push_back(fixture::u32(p + "attention.indexer.head_count", d.idx_heads));
@@ -119,7 +121,8 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
         if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
     } else {
         // the qwen4exp guard pins Flash-Next's own block count and widths, so the tiny model's geometry is set here
-        g.n_layers = (int64_t) d.block_count;
+        g.n_mtp_layers = (int64_t) d.nextn;
+        g.n_layers = (int64_t) (d.block_count - d.nextn);
         g.n_embd = (int64_t) d.embd;
         g.n_head = (int64_t) d.heads;
         g.n_head_kv = (int64_t) d.heads_kv;
@@ -315,6 +318,98 @@ int main(int argc, char** argv) {
                 if (it->name == "blk.3.indexer.k_proj.weight") { ts.erase(it); break; }
         });
         check(e == "missing blk.3.indexer.k_proj.weight", "Flash-Next: a missing indexer tensor is refused (" + e + ")");
+
+        // Qwen4-35B-A3B (qwen4exp with nextn_predict_layers = 1) + upstream merged tensors
+        const Dims kQwen4Lite = {41, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 1, 4, 256, 4, 128};
+        const fs::path q4p = d.path / "qwen4_35b.gguf";
+        fixture::write(q4p, metadata("qwen4exp", kQwen4Lite, 248320), {});
+        strata::core::ModelGeometry q4g;
+        const std::string q4_err = strata::read_geometry(strata::GgufFile(q4p.string()), q4g);
+        check(q4_err.empty() && q4g.family == strata::ModelFamily::Qwen4Exp &&
+                  q4g.n_layers == 40 && q4g.n_mtp_layers == 1 && q4g.ssm_conv_channels == 8192 &&
+                  q4g.hc_dim() == 8192 && strata::core::layer_kind(q4g, 40) == strata::core::LayerKind::Mtp,
+              "Qwen4-35B-A3B metadata: 40 trunk + 1 MTP layer, conv 8192, hc_dim 8192");
+        if (strata::core::kCompiledGeometry.n_embd == 2048) {
+            int64_t q4k = 0;
+            std::string gerr;
+            check(geometry_of(q4p, q4g, q4k, gerr) && q4k == 8, "Qwen4-35B-A3B geometry_from_gguf matches q4_lite");
+        }
+
+        // compiled_geometry_mismatch ignores n_mtp_layers for ModelFamily::Qwen4Exp
+        strata::core::ModelGeometry same_plus_mtp = strata::core::kCompiledGeometry;
+        same_plus_mtp.n_mtp_layers = 1;
+        check(strata::core::compiled_geometry_mismatch(same_plus_mtp).empty(),
+              "compiled_geometry_mismatch ignores n_mtp_layers for Qwen4Exp");
+
+        // Tiny qwen4exp with 4 trunk + 1 MTP layer, using the 4 upstream merged tensors
+        const Dims kTinyQwen4Mtp = {5, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 1, 2, 8, 2, 8};
+        auto merge_4_tensors = [](std::vector<Tensor>& ts) {
+            std::vector<Tensor> out;
+            auto find_shape = [&](const std::string& name) {
+                for (const auto& t : ts) if (t.name == name) return t.shape;
+                return std::vector<uint64_t>{};
+            };
+            for (const auto& t : ts) {
+                const auto dot = t.name.find(".", 4);
+                const std::string blk = t.name.substr(0, dot + 1);
+                const std::string suf = t.name.substr(dot + 1);
+                if (t.name.rfind("blk.", 0) == 0 && suf == "hc_attn_down.weight") {
+                    auto s2 = find_shape(blk + "hc_attn_inject.weight");
+                    out.push_back({blk + "hc_attn_down_inject.weight", {t.shape[0], t.shape[1] + s2[1]}, F32, 70});
+                } else if (t.name.rfind("blk.", 0) == 0 && suf == "hc_ffn_down.weight") {
+                    auto s2 = find_shape(blk + "hc_ffn_inject.weight");
+                    out.push_back({blk + "hc_ffn_down_inject.weight", {t.shape[0], t.shape[1] + s2[1]}, F32, 71});
+                } else if (t.name.rfind("blk.", 0) == 0 && suf == "ssm_beta.weight") {
+                    auto s2 = find_shape(blk + "ssm_alpha.weight");
+                    out.push_back({blk + "ssm_beta_alpha.weight", {t.shape[0], t.shape[1] + s2[1]}, F32, 72});
+                } else if (t.name.rfind("blk.", 0) == 0 && suf == "attn_qkv.weight") {
+                    auto s2 = find_shape(blk + "attn_gate.weight");
+                    out.push_back({blk + "attn_qkv_gate.weight", {t.shape[0], t.shape[1] + s2[1]}, F32, 73});
+                } else if (t.name.rfind("blk.", 0) == 0 &&
+                           (suf == "hc_attn_inject.weight" || suf == "hc_ffn_inject.weight" ||
+                            suf == "ssm_alpha.weight" || suf == "attn_gate.weight")) {
+                    continue;
+                } else {
+                    out.push_back(t);
+                }
+            }
+            ts = std::move(out);
+        };
+        const std::string em = layout_error(d.path, "qwen4exp", kTinyQwen4Mtp, 16, merge_4_tensors);
+        check(em.empty(), "qwen4exp + MTP block + 4 merged tensors passes layout" + (em.empty() ? "" : ": " + em));
+
+        auto missing_hc_head = [](std::vector<Tensor>& ts) {
+            for (auto it = ts.begin(); it != ts.end(); ++it)
+                if (it->name == "blk.4.nextn.hc_head_norm.weight") { ts.erase(it); break; }
+        };
+        check(layout_error(d.path, "qwen4exp", kTinyQwen4Mtp, 16, missing_hc_head) == "missing blk.4.nextn.hc_head_norm.weight",
+              "qwen4exp MTP block requires nextn.hc_head_norm.weight");
+
+        auto bad_merged_shape = [](std::vector<Tensor>& ts) {
+            for (auto it = ts.begin(); it != ts.end(); ++it)
+                if (it->name == "blk.0.attn_qkv.weight" || it->name == "blk.0.attn_gate.weight") it->name = "DROP_" + it->name;
+            ts.erase(std::remove_if(ts.begin(), ts.end(), [](const Tensor& t) { return t.name.rfind("DROP_", 0) == 0; }), ts.end());
+            ts.push_back({"blk.0.attn_qkv_gate.weight", {64, 95}, F32, 88});
+        };
+        const std::string ebad = layout_error(d.path, "qwen4exp", kTinyQwen4Mtp, 16, bad_merged_shape);
+        check(ebad.find("blk.0.attn_qkv_gate.weight") != std::string::npos && ebad.find("wants") != std::string::npos,
+              "wrong shape on merged attn_qkv_gate is refused naming it");
+
+        auto mixed_qkv = [](std::vector<Tensor>& ts) {
+            ts.push_back({"blk.0.attn_qkv_gate.weight", {64, 96}, F32, 89});
+        };
+        const std::string emix1 = layout_error(d.path, "qwen4exp", kTinyQwen4Mtp, 16, mixed_qkv);
+        check(emix1.find("mixed") != std::string::npos && emix1.find("attn_qkv_gate.weight") != std::string::npos,
+              "mixed attn_qkv_gate.weight + split attn_qkv/attn_gate is refused");
+
+        auto mixed_gate_only = [](std::vector<Tensor>& ts) {
+            for (auto it = ts.begin(); it != ts.end(); ++it)
+                if (it->name == "blk.0.attn_qkv.weight") { ts.erase(it); break; }
+            ts.push_back({"blk.0.attn_qkv_gate.weight", {64, 96}, F32, 90});
+        };
+        const std::string emix2 = layout_error(d.path, "qwen4exp", kTinyQwen4Mtp, 16, mixed_gate_only);
+        check(emix2.find("mixed") != std::string::npos && emix2.find("attn_gate.weight") != std::string::npos,
+              "mixed attn_qkv_gate.weight + attn_gate.weight alone is refused");
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;

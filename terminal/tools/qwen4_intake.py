@@ -320,12 +320,17 @@ def layer_tensors(g: Geometry, layer: int) -> list[tuple[str, list[int]]]:
         t += [("attn_q.weight", [N, 2 * g.n_head * g.head_dim]), ("attn_k.weight", [N, g.n_head_kv * g.head_dim]),
               ("attn_v.weight", [N, g.n_head_kv * g.head_dim]), ("attn_output.weight", [g.n_head * g.head_dim, N]),
               ("attn_q_norm.weight", [g.head_dim]), ("attn_k_norm.weight", [g.head_dim])]
-        if g.has_indexer and kind == "attention":
+        if g.has_indexer and kind in ("attention", "mtp"):
             t += [("indexer.q_proj.weight", [N, g.idx_q_heads * g.idx_key_dim]), ("indexer.k_proj.weight", [N, g.idx_key_dim]),
                   ("indexer.q_norm.weight", [g.idx_key_dim]), ("indexer.k_norm.weight", [g.idx_key_dim])]
     if kind == "mtp":
-        t += [("nextn.eh_proj.weight", [2 * N, N]), ("nextn.enorm.weight", [N]), ("nextn.hnorm.weight", [N]),
-              ("nextn.shared_head_norm.weight", [N])]
+        t += [("nextn.eh_proj.weight", [2 * N, N]), ("nextn.enorm.weight", [N])]
+        if g.has_hc:
+            H = g.hc_dim
+            t += [("nextn.hnorm.weight", [H]), ("nextn.hc_head_down.weight", [H, g.hc_lr]),
+                  ("nextn.hc_head_up.weight", [g.hc_lr, H]), ("nextn.hc_head_norm.weight", [H])]
+        else:
+            t += [("nextn.hnorm.weight", [N]), ("nextn.shared_head_norm.weight", [N])]
     return t
 
 

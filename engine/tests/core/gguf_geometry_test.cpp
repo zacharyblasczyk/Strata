@@ -278,6 +278,78 @@ int main(int argc, char** argv) {
         const Result none = run(d.path, with(dense, "general.architecture", nullptr));
         check(none.read_err == "missing general.architecture", "a file without general.architecture says so");
     }
+    {
+        // nextn_predict_layers (0 or positive < block_count) and compress_ratios with MTP entry
+        const ModelGeometry& cg = strata::core::kCompiledGeometry;
+        auto base = full_keys();
+        auto set_u32 = [&](const char* k, int64_t v) {
+            const fixture::Kv kv = fixture::u32(p + k, (uint64_t) v);
+            base = with(base, kv.key, &kv);
+        };
+        set_u32("block_count", cg.n_layers);
+        set_u32("embedding_length", cg.n_embd);
+        set_u32("expert_count", cg.n_expert);
+        set_u32("expert_used_count", cg.n_expert_used);
+        set_u32("expert_feed_forward_length", cg.n_ff);
+        set_u32("expert_shared_feed_forward_length", cg.n_ff_shexp);
+        set_u32("attention.head_count", cg.n_head);
+        set_u32("attention.head_count_kv", cg.n_head_kv);
+        set_u32("attention.key_length", cg.head_dim);
+        set_u32("attention.value_length", cg.head_dim);
+        set_u32("rope.dimension_count", cg.n_rot);
+        set_u32("ssm.conv_kernel", cg.ssm_d_conv);
+        set_u32("ssm.state_size", cg.ssm_state_size);
+        set_u32("ssm.group_count", cg.ssm_k_heads);
+        set_u32("ssm.time_step_rank", cg.ssm_v_heads);
+        set_u32("ssm.inner_size", cg.ssm_value_dim);
+        set_u32("full_attention_interval", cg.qsa_interval);
+        set_u32("hyper_connection.count", cg.hc);
+        set_u32("hyper_connection.low_rank", cg.hc_lr);
+        set_u32("attention.indexer.head_count", cg.idx_q_heads);
+        set_u32("attention.indexer.key_length", cg.idx_key_dim);
+        set_u32("attention.indexer.top_k", cg.idx_top_k);
+        const fixture::Kv cr_base = fixture::u32s(p + "attention.compress_ratios",
+                                                  ratios(cg.n_layers, cg.qsa_interval, (uint64_t) cg.idx_block));
+        base = with(base, cr_base.key, &cr_base);
+
+        const fixture::Kv zmtp = fixture::u32(p + "nextn_predict_layers", 0);
+        const Result rz = run(d.path, with(base, zmtp.key, &zmtp));
+        check(rz.read_err.empty() && rz.g.n_layers == cg.n_layers && rz.g.n_mtp_layers == 0 && rz.guard.empty(),
+              "nextn_predict_layers = 0 is accepted cleanly");
+
+        const fixture::Kv bc_mtp = fixture::u32(p + "block_count", (uint64_t) (cg.n_layers + 1));
+        const fixture::Kv mtp1 = fixture::u32(p + "nextn_predict_layers", 1);
+        std::vector<uint64_t> cr_mtp = ratios(cg.n_layers, cg.qsa_interval, (uint64_t) cg.idx_block);
+        cr_mtp.push_back((uint64_t) cg.idx_block);
+        const fixture::Kv fcr_mtp = fixture::u32s(p + "attention.compress_ratios", cr_mtp);
+        const Result r_mtp = run(d.path, with(with(with(base, bc_mtp.key, &bc_mtp), mtp1.key, &mtp1), fcr_mtp.key, &fcr_mtp));
+        check(r_mtp.read_err.empty() && r_mtp.g.n_layers == cg.n_layers && r_mtp.g.n_mtp_layers == 1 && r_mtp.guard.empty(),
+              "block_count = n_layers + 1 + nextn_predict_layers = 1 passes (n_mtp not pinned)");
+
+        std::vector<uint64_t> cr_zero = ratios(cg.n_layers, cg.qsa_interval, (uint64_t) cg.idx_block);
+        cr_zero.push_back(0);
+        const fixture::Kv fcr_z = fixture::u32s(p + "attention.compress_ratios", cr_zero);
+        const std::string err_z = "compress_ratios[" + std::to_string(cg.n_layers) + "] = 0";
+        check(has(run(d.path, with(with(with(base, bc_mtp.key, &bc_mtp), mtp1.key, &mtp1), fcr_z.key, &fcr_z)).read_err,
+                  err_z.c_str()),
+              "compress_ratios with 0 in the MTP slot is refused");
+
+        std::vector<uint64_t> cr_bad = ratios(cg.n_layers, cg.qsa_interval, (uint64_t) cg.idx_block);
+        cr_bad.push_back(8);
+        const fixture::Kv fcr_b = fixture::u32s(p + "attention.compress_ratios", cr_bad);
+        const std::string err_b = "compress_ratios[" + std::to_string(cg.n_layers) + "] = 8";
+        check(has(run(d.path, with(with(with(base, bc_mtp.key, &bc_mtp), mtp1.key, &mtp1), fcr_b.key, &fcr_b)).read_err,
+                  err_b.c_str()),
+              "compress_ratios with mismatched pooling block in the MTP slot is refused");
+
+        const fixture::Kv mtp_all = fixture::u32(p + "nextn_predict_layers", (uint64_t) cg.n_layers);
+        check(has(run(d.path, with(base, mtp_all.key, &mtp_all)).read_err, "not smaller than block_count"),
+              "nextn_predict_layers >= block_count is refused");
+
+        const fixture::Kv mtp_neg = fixture::i32(p + "nextn_predict_layers", 0xFFFFFFFFull);
+        check(has(run(d.path, with(base, mtp_neg.key, &mtp_neg)).read_err, "must be non-negative"),
+              "negative nextn_predict_layers is refused");
+    }
     std::printf(g_fail ? "gguf_geometry_test: %d FAILED\n" : "gguf_geometry_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
