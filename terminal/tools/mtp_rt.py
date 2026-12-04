@@ -42,6 +42,44 @@ from _paths import gguf_lib  # noqa: E402
 gguf = gguf_lib()
 
 LEGACY_H, LEGACY_FF, LEGACY_NE = 2560, 640, 512
+# Matches STRATA_GU_FMTS / STRATA_D_FMTS in engine/src/kernels/cuda/iq_kernels.cu (`native_expert_supported`).
+NATIVE_GU_TYPES = {
+    gguf.GGMLQuantizationType.Q4_0,
+    gguf.GGMLQuantizationType.Q4_1,
+    gguf.GGMLQuantizationType.Q5_0,
+    gguf.GGMLQuantizationType.Q8_0,
+    gguf.GGMLQuantizationType.Q2_K,
+    gguf.GGMLQuantizationType.Q3_K,
+    gguf.GGMLQuantizationType.Q4_K,
+    gguf.GGMLQuantizationType.Q5_K,
+    gguf.GGMLQuantizationType.Q6_K,
+    gguf.GGMLQuantizationType.IQ2_XXS,
+    gguf.GGMLQuantizationType.IQ2_XS,
+    gguf.GGMLQuantizationType.IQ3_XXS,
+    gguf.GGMLQuantizationType.IQ4_NL,
+    gguf.GGMLQuantizationType.IQ3_S,
+    gguf.GGMLQuantizationType.IQ2_S,
+    gguf.GGMLQuantizationType.IQ4_XS,
+    gguf.GGMLQuantizationType.IQ1_M,
+    gguf.GGMLQuantizationType.Q2_0,
+}
+NATIVE_D_TYPES = {
+    gguf.GGMLQuantizationType.Q4_0,
+    gguf.GGMLQuantizationType.Q4_1,
+    gguf.GGMLQuantizationType.Q5_0,
+    gguf.GGMLQuantizationType.Q5_1,
+    gguf.GGMLQuantizationType.Q8_0,
+    gguf.GGMLQuantizationType.Q2_K,
+    gguf.GGMLQuantizationType.Q3_K,
+    gguf.GGMLQuantizationType.Q4_K,
+    gguf.GGMLQuantizationType.Q5_K,
+    gguf.GGMLQuantizationType.Q6_K,
+    gguf.GGMLQuantizationType.IQ3_XXS,
+    gguf.GGMLQuantizationType.IQ4_NL,
+    gguf.GGMLQuantizationType.IQ3_S,
+    gguf.GGMLQuantizationType.IQ4_XS,
+    gguf.GGMLQuantizationType.Q2_0,
+}
 Q8 = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
       "self_attn.v_proj.weight", "self_attn.o_proj.weight", "self_attn.indexer.index_qk_proj.weight",
       "mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"}
@@ -175,8 +213,15 @@ def _tensor_to_f32_norm_entry(t, add_one: bool) -> tuple[str, int, int, bytes]:
 
 def _write_native_experts(out: Path, gate: np.ndarray, up: np.ndarray | None, dn: np.ndarray,
                           gu_type: int, d_type: int, ne: int, h: int, ff: int) -> tuple[int, str]:
-    gu_enum = gguf.GGMLQuantizationType(gu_type)
-    d_enum = gguf.GGMLQuantizationType(d_type)
+    try:
+        gu_enum = gguf.GGMLQuantizationType(gu_type)
+        d_enum = gguf.GGMLQuantizationType(d_type)
+    except ValueError as e:
+        raise ValueError(f"unsupported native expert GGML type id ({gu_type}/{d_type}): {e}") from e
+    if gu_enum not in NATIVE_GU_TYPES:
+        raise ValueError(f"unsupported native expert gate/up type {gu_enum.name} ({gu_type})")
+    if d_enum not in NATIVE_D_TYPES:
+        raise ValueError(f"unsupported native expert down type {d_enum.name} ({d_type})")
     gu_blk, gu_bsz = gguf.GGML_QUANT_SIZES[gu_enum]
     d_blk, d_bsz = gguf.GGML_QUANT_SIZES[d_enum]
     if h % gu_blk != 0 or ff % d_blk != 0:
@@ -244,11 +289,15 @@ def _run_legacy(r, tens: dict[str, object], out: Path) -> tuple[int, str, int, l
 
     gu_type = int(gu_t.tensor_type)
     d_type = int(dn_t.tensor_type)
-    gu = np.asarray(gu_t.data)
-    dn = np.asarray(dn_t.data)
+    if tuple(int(d) for d in gu_t.shape) != (h, 2 * ff, ne):
+        raise ValueError(f"{gu_t.name}: unexpected shape {list(gu_t.shape)}, expected [{h}, {2 * ff}, {ne}]")
+    if tuple(int(d) for d in dn_t.shape) != (ff, h, ne):
+        raise ValueError(f"{dn_t.name}: unexpected shape {list(dn_t.shape)}, expected [{ff}, {h}, {ne}]")
+    gu = np.ascontiguousarray(np.asarray(gu_t.data)).view(np.uint8)
+    dn = np.ascontiguousarray(np.asarray(dn_t.data)).view(np.uint8)
     exp_meta = out / "experts.txt"
     q2_0_id = int(gguf.GGMLQuantizationType.Q2_0)
-    if gu_type == q2_0_id and d_type == q2_0_id and (h, ff, ne) == (LEGACY_H, LEGACY_FF, LEGACY_NE):
+    if gu_type == q2_0_id and d_type == q2_0_id and h % 64 == 0 and ff % 64 == 0:
         q2_gu_row = (h // 64) * 18
         q2_d_row = (ff // 64) * 18
         assert gu.shape == (ne, 2 * ff, q2_gu_row) and dn.shape == (ne, h, q2_d_row), (gu.shape, dn.shape)
@@ -274,24 +323,11 @@ def _run_legacy(r, tens: dict[str, object], out: Path) -> tuple[int, str, int, l
             arr = data.astype(np.float32) + 1.0
             entries.append((short, "f32", 1, arr.size, arr.tobytes()))
         elif short in Q8:
-            if int(t.tensor_type) == int(gguf.GGMLQuantizationType.Q8_0):
-                kind, rows, cols, raw = _tensor_to_q8_0_entry(t)
-                entries.append((short, kind, rows, cols, raw))
-            else:
-                u16 = data.view(np.uint16) if data.dtype != np.uint16 else data
-                u16 = u16.reshape(data.shape[0], -1)
-                rows, cols = u16.shape
-                f32 = (u16.astype(np.uint32) << 16).view(np.float32)
-                entries.append((short, "q8_0", rows, cols, q8_0(f32)))
+            kind, rows, cols, raw = _tensor_to_q8_0_entry(t)
+            entries.append((short, kind, rows, cols, raw))
         else:
-            if int(t.tensor_type) == int(gguf.GGMLQuantizationType.BF16):
-                u16 = data.view(np.uint16) if data.dtype != np.uint16 else data
-                u16 = u16.reshape(data.shape[0], -1)
-                rows, cols = u16.shape
-                entries.append((short, "bf16", rows, cols, u16.tobytes()))
-            else:
-                kind, rows, cols, raw = _tensor_to_bf16_entry(t)
-                entries.append((short, kind, rows, cols, raw))
+            kind, rows, cols, raw = _tensor_to_bf16_entry(t)
+            entries.append((short, kind, rows, cols, raw))
     dense_bytes, lines = _write_dense(out, entries)
     return exp_bytes, exp_desc, dense_bytes, lines
 
@@ -351,6 +387,10 @@ def _run_qwen4_blk(r, tens: dict[str, object], out: Path) -> tuple[int, str, int
 
     gu_enum = gguf.GGMLQuantizationType(gu_type)
     d_enum = gguf.GGMLQuantizationType(d_type)
+    if gu_enum not in NATIVE_GU_TYPES:
+        raise ValueError(f"unsupported native expert gate/up type {gu_enum.name} ({gu_type})")
+    if d_enum not in NATIVE_D_TYPES:
+        raise ValueError(f"unsupported native expert down type {d_enum.name} ({d_type})")
     gu_blk, gu_bsz = gguf.GGML_QUANT_SIZES[gu_enum]
     d_blk, d_bsz = gguf.GGML_QUANT_SIZES[d_enum]
     if h % gu_blk != 0 or ff % d_blk != 0:
@@ -358,9 +398,15 @@ def _run_qwen4_blk(r, tens: dict[str, object], out: Path) -> tuple[int, str, int
     gu_row = (h // gu_blk) * gu_bsz
     d_row = (ff // d_blk) * d_bsz
 
-    gate = np.asarray(gate_t.data).view(np.uint8).reshape(ne, ff, gu_row)
-    up = np.asarray(up_t.data).view(np.uint8).reshape(ne, ff, gu_row)
-    dn = np.asarray(dn_t.data).view(np.uint8).reshape(ne, h, d_row)
+    if tuple(int(d) for d in gate_t.shape) != (h, ff, ne):
+        raise ValueError(f"{gate_t.name}: unexpected shape {list(gate_t.shape)}, expected [{h}, {ff}, {ne}]")
+    if tuple(int(d) for d in up_t.shape) != (h, ff, ne):
+        raise ValueError(f"{up_t.name}: unexpected shape {list(up_t.shape)}, expected [{h}, {ff}, {ne}]")
+    if tuple(int(d) for d in dn_t.shape) != (ff, h, ne):
+        raise ValueError(f"{dn_t.name}: unexpected shape {list(dn_t.shape)}, expected [{ff}, {h}, {ne}]")
+    gate = np.ascontiguousarray(np.asarray(gate_t.data)).view(np.uint8).reshape(ne, ff, gu_row)
+    up = np.ascontiguousarray(np.asarray(up_t.data)).view(np.uint8).reshape(ne, ff, gu_row)
+    dn = np.ascontiguousarray(np.asarray(dn_t.data)).view(np.uint8).reshape(ne, h, d_row)
     exp_bytes, exp_desc = _write_native_experts(out, gate, up, dn, gu_type, d_type, ne, h, ff)
 
     dense: dict[str, tuple[str, int, int, bytes]] = {}

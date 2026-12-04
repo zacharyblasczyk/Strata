@@ -580,5 +580,92 @@ class TestMtpRt(unittest.TestCase):
             self.assertIn("expected shape", proc.stdout + proc.stderr)
 
 
+    def test_unsupported_expert_dtypes_and_3d_shape_rejected(self):
+        H, FF, NE, HC, LR = 64, 32, 4, 2, 16
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Unsupported down dtype (IQ2_XXS or BF16) must raise ValueError cleanly
+            bad_dtype_gguf = d / "bad_dtype.gguf"
+            w = gguf.GGUFWriter(bad_dtype_gguf, "qwen4exp")
+            w.add_uint32("qwen4exp.block_count", 2)
+            w.add_uint32("qwen4exp.nextn_predict_layers", 1)
+            w.add_uint32("qwen4exp.embedding_length", H)
+            w.add_uint32("qwen4exp.expert_count", NE)
+            w.add_uint32("qwen4exp.expert_feed_forward_length", FF)
+            w.add_uint32("qwen4exp.hyper_connection.count", HC)
+            w.add_uint32("qwen4exp.hyper_connection.low_rank", LR)
+            bp = "blk.1."
+            _add_quant_tensor(w, bp + "ffn_gate_exps.weight", _bf16_u8(np.zeros((NE, FF, H), dtype=np.float32)), [H, FF, NE], Q.BF16)
+            _add_quant_tensor(w, bp + "ffn_up_exps.weight", _bf16_u8(np.zeros((NE, FF, H), dtype=np.float32)), [H, FF, NE], Q.BF16)
+            _add_quant_tensor(w, bp + "ffn_down_exps.weight", _bf16_u8(np.zeros((NE, H, FF), dtype=np.float32)), [FF, H, NE], Q.BF16)
+            _add_quant_tensor(w, bp + "nextn.eh_proj.weight", _q8_0_u8(np.zeros((H, 2 * H), dtype=np.float32)), [2 * H, H], Q.Q8_0)
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+            r = mtp_rt._open_readers(bad_dtype_gguf)[0]
+            tens = {t.name: t for t in r.tensors}
+            with self.assertRaisesRegex(ValueError, "unsupported native expert"):
+                mtp_rt._run_qwen4_blk(r, tens, d / "out1")
+
+            # Transposed 3D expert shape with same byte size must be refused
+            bad_shape_gguf = d / "bad_shape.gguf"
+            w2 = gguf.GGUFWriter(bad_shape_gguf, "qwen4exp")
+            w2.add_uint32("qwen4exp.block_count", 2)
+            w2.add_uint32("qwen4exp.nextn_predict_layers", 1)
+            w2.add_uint32("qwen4exp.embedding_length", H)
+            w2.add_uint32("qwen4exp.expert_count", NE)
+            w2.add_uint32("qwen4exp.expert_feed_forward_length", FF)
+            w2.add_uint32("qwen4exp.hyper_connection.count", HC)
+            w2.add_uint32("qwen4exp.hyper_connection.low_rank", LR)
+            _add_quant_tensor(w2, bp + "ffn_gate_exps.weight", _q8_0_u8(np.zeros((FF, NE, H), dtype=np.float32)), [H, NE, FF], Q.Q8_0)
+            _add_quant_tensor(w2, bp + "ffn_up_exps.weight", _q8_0_u8(np.zeros((NE, FF, H), dtype=np.float32)), [H, FF, NE], Q.Q8_0)
+            _add_quant_tensor(w2, bp + "ffn_down_exps.weight", _q8_0_u8(np.zeros((NE, H, FF), dtype=np.float32)), [FF, H, NE], Q.Q8_0)
+            _add_quant_tensor(w2, bp + "nextn.eh_proj.weight", _q8_0_u8(np.zeros((H, 2 * H), dtype=np.float32)), [2 * H, H], Q.Q8_0)
+            w2.write_header_to_file()
+            w2.write_kv_data_to_file()
+            w2.write_tensors_to_file()
+            w2.close()
+            r2 = mtp_rt._open_readers(bad_shape_gguf)[0]
+            tens2 = {t.name: t for t in r2.tensors}
+            with self.assertRaisesRegex(ValueError, "unexpected shape"):
+                mtp_rt._run_qwen4_blk(r2, tens2, d / "out2")
+
+    def test_legacy_q2_0_q4lite_s2_and_f16_q8_projection(self):
+        # Verify q4_lite-sized (256, 64, 8) Q2_0 legacy GGUF emits S2 layout without experts.txt and handles F16 Q8 projections
+        H, FF, NE, HC, LR = 128, 64, 8, 4, 32
+        NH, NKV, HD = 16, 2, 16
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            p = d / "q4lite-legacy-q2.gguf"
+            out_dir = d / "rt"
+            w = gguf.GGUFWriter(p, "qwen4exp-mtp")
+            w.add_uint32("qwen4exp-mtp.embedding_length", H)
+            w.add_uint32("qwen4exp-mtp.expert_feed_forward_length", FF)
+            w.add_uint32("qwen4exp-mtp.expert_count", NE)
+            gu_raw = np.zeros((NE, 2 * FF, (H // 64) * 18), dtype=np.uint8)
+            dn_raw = np.zeros((NE, H, (FF // 64) * 18), dtype=np.uint8)
+            _add_quant_tensor(w, "mtp.layers.0.mlp.experts.gate_up_proj", gu_raw, [H, 2 * FF, NE], Q.Q2_0)
+            _add_quant_tensor(w, "mtp.layers.0.mlp.experts.down_proj", dn_raw, [FF, H, NE], Q.Q2_0)
+            w.add_tensor("mtp.layers.0.self_attn.k_norm.weight", np.ones((HD,), dtype=np.float32), raw_dtype=Q.F32)
+            # Store a Q8 projection as F16 (previously corrupted as BF16 in _run_legacy)
+            f16_mat = np.ones((H, H), dtype=np.float16) * 0.5
+            w.add_tensor("mtp.fc_embedding.weight", f16_mat, raw_dtype=Q.F16)
+            w.add_tensor("mtp.fc_hidden.weight", np.zeros((H, H), dtype=np.uint16), raw_dtype=Q.BF16)
+            w.write_header_to_file()
+            w.write_kv_data_to_file()
+            w.write_tensors_to_file()
+            w.close()
+            self._run_cli(p, out_dir)
+            self.assertFalse((out_dir / "experts.txt").exists(), "Q2_0 S2 layout must not write experts.txt")
+            self.assertEqual((out_dir / "experts.bin").stat().st_size, NE * 3 * (H * FF * 18 // 64))
+            dense_lines = {ln.split()[0]: ln.split() for ln in (out_dir / "dense.txt").read_text().splitlines() if ln}
+            self.assertEqual(dense_lines["fc_embedding.weight"][1], "q8_0")
+            off, nb = int(dense_lines["fc_embedding.weight"][4]), int(dense_lines["fc_embedding.weight"][5])
+            blob = (out_dir / "dense.bin").read_bytes()[off:off + nb]
+            deq = gguf.quants.dequantize(np.frombuffer(blob, dtype=np.uint8), Q.Q8_0).reshape(H, H)
+            np.testing.assert_allclose(deq, 0.5, atol=0.01)
+
+
 if __name__ == "__main__":
     unittest.main()
