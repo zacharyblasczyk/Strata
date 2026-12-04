@@ -93,6 +93,71 @@ int main(int argc, char**) {
         bad += mode_bad;
     }
 
+    // ---- native_router_topk (256, 8) & (512, 10): single vs multi bitwise identity and contract check
+    {
+        int sup_bad = 0;
+        if (!native_router_topk_supported(512, 10) || !native_router_topk_supported(256, 8) ||
+            native_router_topk_supported(256, 10) || native_router_topk_supported(512, 8))
+            ++sup_bad;
+        std::printf("  %-52s %s\n", "native_router_topk_supported contract", sup_bad ? "*** NO ***" : "ok");
+        bad += sup_bad;
+
+        const char* names[] = {"normal", "ties", "NaN"};
+        for (int mode = 0; mode < 3; ++mode) {
+            int mode_bad = 0, cases = 0;
+            for (int n = 1; n <= 19; ++n) {
+                const int NE = 256, K = 8;
+                std::vector<float> lg((size_t) n * NE);
+                for (auto& v : lg) v = gauss(rng) * 2.0f;
+                if (mode == 1)
+                    for (size_t i = 0; i < lg.size(); ++i) lg[i] = (float) (int) (lg[i] * 2.0f) * 0.5f;
+                if (mode == 2)
+                    for (int t = 0; t < n; ++t) lg[(size_t) t * NE + (size_t) (rng() % NE)] = std::nanf("");
+                float* d_l = up(lg);
+                int32_t *d_i, *d_ir;
+                float *d_w, *d_wr;
+                check(cudaMalloc(&d_i, (size_t) n * K * 4), "i256");
+                check(cudaMalloc(&d_ir, (size_t) n * K * 4), "ir256");
+                check(cudaMalloc(&d_w, (size_t) n * K * 4), "w256");
+                check(cudaMalloc(&d_wr, (size_t) n * K * 4), "wr256");
+                native_router_topk(d_l, d_i, d_w, NE, K, n, st);
+                for (int t = 0; t < n; ++t)
+                    native_router_topk(d_l + (size_t) t * NE, d_ir + t * K, d_wr + t * K, NE, K, 1, st);
+                check(cudaDeviceSynchronize(), "sync256");
+                const auto i1 = down(d_i, (size_t) n * K), i2 = down(d_ir, (size_t) n * K);
+                const auto w1 = down(d_w, (size_t) n * K), w2 = down(d_wr, (size_t) n * K);
+                ++cases;
+                if (std::memcmp(i1.data(), i2.data(), i1.size() * 4) != 0 ||
+                    std::memcmp(w1.data(), w2.data(), w1.size() * 4) != 0) {
+                    std::printf("    *** native_router_topk(256,8) multi != single n=%d (%s) ***\n", n, names[mode]);
+                    ++mode_bad;
+                }
+                if (mode != 2) {
+                    for (int t = 0; t < n; ++t) {
+                        std::vector<int> ord(NE);
+                        for (int idx = 0; idx < NE; ++idx) ord[idx] = idx;
+                        const float* row = lg.data() + (size_t) t * NE;
+                        std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+                            return row[a] != row[b] ? row[a] > row[b] : a < b;
+                        });
+                        double sum = 0;
+                        for (int j = 0; j < K; ++j) sum += std::exp((double) row[ord[j]] - row[ord[0]]);
+                        for (int j = 0; j < K; ++j) {
+                            const double want = std::exp((double) row[ord[j]] - row[ord[0]]) / sum;
+                            if (i1[(size_t) t * K + j] != ord[j] || std::fabs(w1[(size_t) t * K + j] - want) > 1e-5)
+                                ++mode_bad;
+                        }
+                    }
+                }
+                cudaFree(d_l); cudaFree(d_i); cudaFree(d_ir); cudaFree(d_w); cudaFree(d_wr);
+            }
+            std::printf("  %-52s %s (%d cases)\n",
+                        (std::string("router topk(256,8) multi == single/ref, ") + names[mode]).c_str(),
+                        mode_bad ? "*** NO ***" : "bitwise", cases);
+            bad += mode_bad;
+        }
+    }
+
     // ---- #1357: a model that does not have 512 experts takes the generic router (the native one reads 512 floats a
     // row, so mtp.cpp's per-token call is guarded by n_expert == 512 like its siblings): router_top10 on 256-wide
     // rows picks the host reference's ids in order, with its renormalised softmax weights
