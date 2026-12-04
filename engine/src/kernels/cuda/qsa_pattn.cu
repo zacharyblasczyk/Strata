@@ -38,6 +38,13 @@ int pattn_mode() {
         const int x = v != nullptr && *v != '\0' ? std::atoi(v) : 0;
         if (x == 0) return 0;
 #if STRATA_PATTN_BUILT
+        if constexpr (strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv != 12) {
+            std::fprintf(stderr, "strata pattn: STRATA_PATTN_SM60 is set, but sm_6x pattn requires G=12 "
+                                 "(compiled geometry has G=%lld); the usual attention runs\n",
+                         (long long) (strata::core::kCompiledGeometry.n_head /
+                                       strata::core::kCompiledGeometry.n_head_kv));
+            return 0;
+        }
         std::fprintf(stderr, "strata pattn: STRATA_PATTN_SM60=%d: the prompt path's QSA attention on the sm_6x score / "
                              "value kernels (bit for bit qsa_decode_attn_batch; int8 K/V)\n", x);
         return 1;
@@ -413,44 +420,49 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
                               int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn,
                               int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
-    if constexpr (G != 12) return false;
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
-        !pools.page_table || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
-        pools.v_q4 != nullptr || !pools.k_scale || !pools.v_scale)
+    if constexpr (G != 12) {
+        (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s;
+        (void) scratch; (void) scratch_floats; (void) attn; (void) stream;
         return false;
-    const cudaStream_t st = (cudaStream_t) stream;
-    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
-    const float scale = 1.0f / sqrtf((float) HD);
-    if (n_chunks > NCM) return false;   // a longer selection keeps the usual path
-    // the scratch holds the blocks of one batch of queries (probabilities, rows, m and l of every chunk), evenly split
-    const uint64_t per_q = (uint64_t) s.n_head_kv * (uint64_t) n_chunks * PS_BLK;
-    const int64_t max_batch = (int64_t) (scratch_floats / per_q);
-    if (max_batch < 1) return false;
-    const int64_t n_batches = (n_q + max_batch - 1) / max_batch;
-    const int64_t batch = (n_q + n_batches - 1) / n_batches;
-    for (int64_t t0 = 0; t0 < n_q; t0 += batch) {
-        const int64_t nb = n_q - t0 < batch ? n_q - t0 : batch;
-        const dim3 g1((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) nb);
-        const dim3 g2((unsigned) s.n_head_kv, (unsigned) nb);
-        const float* qb = q + (size_t) t0 * s.n_head * HD;
-        const int32_t* ib = ids + (size_t) t0 * cap;
-        const int32_t* sb = steps + (size_t) t0 * kStepCount;
-        ps_score_x_kernel<1><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
-                                                     scratch, n_chunks, (int) cap);
-        ps_value_d4_kernel<<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
-                                              attn + (size_t) t0 * s.n_head * HD);
-    }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        // a launch that did not start: say so once, and let the caller run the usual attention over the whole chunk
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
-            std::fprintf(stderr, "strata pattn: launch failed (%s); the usual attention runs instead\n", cudaGetErrorString(e));
+    } else {
+        if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
+            !pools.page_table || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
+            pools.v_q4 != nullptr || !pools.k_scale || !pools.v_scale)
+            return false;
+        const cudaStream_t st = (cudaStream_t) stream;
+        const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+        const float scale = 1.0f / sqrtf((float) HD);
+        if (n_chunks > NCM) return false;   // a longer selection keeps the usual path
+        // the scratch holds the blocks of one batch of queries (probabilities, rows, m and l of every chunk), evenly split
+        const uint64_t per_q = (uint64_t) s.n_head_kv * (uint64_t) n_chunks * PS_BLK;
+        const int64_t max_batch = (int64_t) (scratch_floats / per_q);
+        if (max_batch < 1) return false;
+        const int64_t n_batches = (n_q + max_batch - 1) / max_batch;
+        const int64_t batch = (n_q + n_batches - 1) / n_batches;
+        for (int64_t t0 = 0; t0 < n_q; t0 += batch) {
+            const int64_t nb = n_q - t0 < batch ? n_q - t0 : batch;
+            const dim3 g1((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) nb);
+            const dim3 g2((unsigned) s.n_head_kv, (unsigned) nb);
+            const float* qb = q + (size_t) t0 * s.n_head * HD;
+            const int32_t* ib = ids + (size_t) t0 * cap;
+            const int32_t* sb = steps + (size_t) t0 * kStepCount;
+            ps_score_x_kernel<1><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
+                                                         scratch, n_chunks, (int) cap);
+            ps_value_d4_kernel<<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
+                                                  attn + (size_t) t0 * s.n_head * HD);
         }
-        return false;
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            // a launch that did not start: say so once, and let the caller run the usual attention over the whole chunk
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                std::fprintf(stderr, "strata pattn: launch failed (%s); the usual attention runs instead\n", cudaGetErrorString(e));
+            }
+            return false;
+        }
+        return true;
     }
-    return true;
 }
 
 #else  // not the experimental sm_60 CUDA build

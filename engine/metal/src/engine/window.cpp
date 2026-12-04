@@ -734,6 +734,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         return false;
     }
     if (!f_.open(shard1, err)) return false;
+    if (f_.find("blk.0.attn_qkv_gate.weight") != nullptr || f_.find("blk.0.hc_attn_down_inject.weight") != nullptr) {
+        err = "metal window: merged upstream GGUF tensors are not supported on Metal without pre-splitting";
+        return false;
+    }
     cx_ = std::make_unique<mtl::Context>();
     stream_ = ExpertStream::wanted(f_, *cx_);
     g_f16_auto = f16_auto_for(f_.path, stream_);   // STRATA_METAL_F16 unset: a resident IQ3_S / Q2_0 pack takes the fp16 decode windows

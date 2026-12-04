@@ -3,6 +3,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/native_dense.hpp"
+#include "strata/core/geometry.hpp"
 #include <cstdlib>
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -79,7 +80,24 @@ std::vector<uint8_t> q8_0_of(const float* x, uint64_t n) {
     }
     return out;
 }
+int64_t blk_layer(const std::string& name) {
+    if (name.rfind("blk.", 0) != 0 || name.size() <= 4 || name[4] < '0' || name[4] > '9') return -1;
+    char* end = nullptr;
+    const long long l = std::strtoll(name.c_str() + 4, &end, 10);
+    if (end == name.c_str() + 4 || *end != '.') return -1;
+    return l;
+}
+bool in_trunk(const std::string& name) {
+    const int64_t l = blk_layer(name);
+    return l < 0 || l < strata::core::kCompiledGeometry.n_layers;
+}
+bool is_merged_upstream(const std::string& name) {
+    return name.rfind("blk.", 0) == 0 &&
+           (name.ends_with(".attn_qkv_gate.weight") || name.ends_with(".ssm_beta_alpha.weight") ||
+            name.ends_with(".hc_attn_down_inject.weight") || name.ends_with(".hc_ffn_down_inject.weight"));
+}
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
+    if (!in_trunk(tensor.name)) return false;
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
     // Match the native PLE kernel: Q2_0, IQ3_XXS, IQ4_XS and Q8_0 (UD-Q4_K_XL). Other keys retain the packed BF16
@@ -188,10 +206,16 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
     try {
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors())
+            for (const auto& tensor : gguf.tensors()) {
+                if (in_trunk(tensor.name) && is_merged_upstream(tensor.name)) {
+                    err = "native dense (SYCL): merged upstream GGUF tensor " + tensor.name +
+                          " is not supported on SYCL without pre-splitting";
+                    return false;
+                }
                 if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
                     tensor.shape.size() == 2)
                     out.insert(tensor.name);
+            }
         }
         return true;
     } catch (const std::exception& error) {
@@ -300,6 +324,11 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
             for (const auto& tensor : gguf.tensors()) {
+                if (in_trunk(tensor.name) && is_merged_upstream(tensor.name)) {
+                    err = "native dense (SYCL): merged upstream GGUF tensor " + tensor.name +
+                          " is not supported on SYCL without pre-splitting";
+                    return false;
+                }
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {

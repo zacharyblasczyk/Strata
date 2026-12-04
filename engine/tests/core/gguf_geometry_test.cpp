@@ -50,36 +50,37 @@ std::vector<uint64_t> ratios(int64_t layers, int64_t interval, uint64_t block) {
 /// are left out), with a vocabulary of `vocab` tokens.
 std::vector<fixture::Kv> full_keys(size_t vocab = 1000) {
     using namespace fixture;
+    const ModelGeometry& cg = strata::core::kCompiledGeometry;
     const std::string p = "qwen4exp.";
     std::vector<std::string> tokens(vocab);
     for (size_t i = 0; i < vocab; ++i) tokens[i] = "t" + std::to_string(i);
     return {str("general.architecture", "qwen4exp"),
-            u32(p + "block_count", 48),
+            u32(p + "block_count", (uint64_t) cg.n_layers),
             u32(p + "context_length", 262144),
-            u32(p + "embedding_length", 2560),
-            u32(p + "attention.head_count", 24),
-            u32(p + "attention.head_count_kv", 2),
+            u32(p + "embedding_length", (uint64_t) cg.n_embd),
+            u32(p + "attention.head_count", (uint64_t) cg.n_head),
+            u32(p + "attention.head_count_kv", (uint64_t) cg.n_head_kv),
             f32(p + "rope.freq_base", 1e7f),
-            f32(p + "attention.layer_norm_rms_epsilon", 1e-6f),
-            u32(p + "expert_count", 512),
-            u32(p + "expert_used_count", 10),
-            u32(p + "attention.key_length", 256),
-            u32(p + "attention.value_length", 256),
-            u32(p + "expert_feed_forward_length", 640),
-            u32(p + "expert_shared_feed_forward_length", 640),
-            u32(p + "ssm.conv_kernel", 4),
-            u32(p + "ssm.state_size", 128),
-            u32(p + "ssm.group_count", 16),
-            u32(p + "ssm.time_step_rank", 48),
-            u32(p + "ssm.inner_size", 6144),
-            u32(p + "full_attention_interval", 4),
-            u32(p + "rope.dimension_count", 64),
-            u32(p + "hyper_connection.count", 4),
-            u32(p + "hyper_connection.low_rank", 320),
-            u32(p + "attention.indexer.head_count", 4),
-            u32(p + "attention.indexer.key_length", 128),
-            u32(p + "attention.indexer.top_k", 2048),
-            u32s(p + "attention.compress_ratios", ratios(48, 4, 4)),
+            f32(p + "attention.layer_norm_rms_epsilon", cg.rms_eps),
+            u32(p + "expert_count", (uint64_t) cg.n_expert),
+            u32(p + "expert_used_count", (uint64_t) cg.n_expert_used),
+            u32(p + "attention.key_length", (uint64_t) cg.head_dim),
+            u32(p + "attention.value_length", (uint64_t) cg.head_dim),
+            u32(p + "expert_feed_forward_length", (uint64_t) cg.n_ff),
+            u32(p + "expert_shared_feed_forward_length", (uint64_t) cg.n_ff_shexp),
+            u32(p + "ssm.conv_kernel", (uint64_t) cg.ssm_d_conv),
+            u32(p + "ssm.state_size", (uint64_t) cg.ssm_state_size),
+            u32(p + "ssm.group_count", (uint64_t) cg.ssm_k_heads),
+            u32(p + "ssm.time_step_rank", (uint64_t) cg.ssm_v_heads),
+            u32(p + "ssm.inner_size", (uint64_t) cg.ssm_value_dim),
+            u32(p + "full_attention_interval", (uint64_t) cg.qsa_interval),
+            u32(p + "rope.dimension_count", (uint64_t) cg.n_rot),
+            u32(p + "hyper_connection.count", (uint64_t) cg.hc),
+            u32(p + "hyper_connection.low_rank", (uint64_t) cg.hc_lr),
+            u32(p + "attention.indexer.head_count", (uint64_t) cg.idx_q_heads),
+            u32(p + "attention.indexer.key_length", (uint64_t) cg.idx_key_dim),
+            u32(p + "attention.indexer.top_k", (uint64_t) cg.idx_top_k),
+            u32s(p + "attention.compress_ratios", ratios(cg.n_layers, cg.qsa_interval, (uint64_t) cg.idx_block)),
             str("tokenizer.ggml.model", "gpt2"),
             strs("tokenizer.ggml.tokens", tokens)};
 }
@@ -159,24 +160,26 @@ int main(int argc, char** argv) {
     std::printf("gguf_geometry_test\n");
     TempDir d;
     const std::string p = "qwen4exp.";
+    const ModelGeometry& cg = strata::core::kCompiledGeometry;
     {
         const Result r = run(d.path, full_keys());
-        ModelGeometry want = strata::core::kCompiledGeometry;
+        ModelGeometry want = cg;
         want.n_vocab = 1000;
         check(r.read_err.empty(), "the full key set reads" + (r.read_err.empty() ? "" : ": " + r.read_err));
         check(same_shape(r.g, want), "  and gives the compiled shape (vocabulary from tokenizer.ggml.tokens)");
-        check(r.g.ssm_conv_channels == 10240, "  conv channels derived: 2 x 128 x 16 + 6144 = 10240");
+        const int64_t want_conv = 2 * cg.ssm_state_size * cg.ssm_k_heads + cg.ssm_value_dim;
+        check(r.g.ssm_conv_channels == want_conv, "  conv channels derived: 2 x state x k_heads + value_dim");
         check(r.unsupported.empty() && r.guard.empty(), "  which the kernels run, and the guard passes");
     }
     {
-        // the six keys tests/core/native_dense_ple_key_test.cpp writes: everything else is the compiled value
+        // the six required keys: everything else keeps the compiled default
         const std::vector<fixture::Kv> six = {
-            fixture::str("general.architecture", "qwen4exp"), fixture::u32(p + "block_count", 48),
-            fixture::u32(p + "embedding_length", 2560),       fixture::u32(p + "expert_count", 512),
-            fixture::u32(p + "expert_used_count", 10),        fixture::u32(p + "attention.head_count", 24),
-            fixture::u32(p + "attention.head_count_kv", 2)};
+            fixture::str("general.architecture", "qwen4exp"), fixture::u32(p + "block_count", (uint64_t) cg.n_layers),
+            fixture::u32(p + "embedding_length", (uint64_t) cg.n_embd), fixture::u32(p + "expert_count", (uint64_t) cg.n_expert),
+            fixture::u32(p + "expert_used_count", (uint64_t) cg.n_expert_used), fixture::u32(p + "attention.head_count", (uint64_t) cg.n_head),
+            fixture::u32(p + "attention.head_count_kv", (uint64_t) cg.n_head_kv)};
         const Result r = run(d.path, six);
-        check(r.read_err.empty() && same_shape(r.g, strata::core::kCompiledGeometry) && r.guard.empty(),
+        check(r.read_err.empty() && same_shape(r.g, cg) && r.guard.empty(),
               "only the six required keys: the rest keeps the compiled values");
         for (const char* key : {"block_count", "embedding_length", "expert_count", "expert_used_count",
                                 "attention.head_count", "attention.head_count_kv"}) {
@@ -206,47 +209,53 @@ int main(int argc, char** argv) {
         const fixture::Kv sh = fixture::u32(p + "expert_shared_feed_forward_length", 1280);
         check(has(run(d.path, with(full_keys(), sh.key, &sh)).read_err, "expert_shared_feed_forward_length = 1280"),
               "a shared expert wider than the routed ones is refused");
-        const fixture::Kv in = fixture::u32(p + "ssm.inner_size", 4096);
+        const uint64_t bad_inner = cg.ssm_value_dim == 4096 ? 6144 : 4096;
+        const fixture::Kv in = fixture::u32(p + "ssm.inner_size", bad_inner);
         check(has(run(d.path, with(full_keys(), in.key, &in)).read_err, "square heads"),
               "ssm.inner_size other than state_size x time_step_rank is refused");
-        std::vector<uint64_t> shifted = ratios(48, 4, 4);
+        std::vector<uint64_t> shifted = ratios(cg.n_layers, cg.qsa_interval, (uint64_t) cg.idx_block);
         shifted[3] = 0;
-        shifted[2] = 4;
+        shifted[2] = (uint64_t) cg.idx_block;
         const fixture::Kv cr = fixture::u32s(p + "attention.compress_ratios", shifted);
         check(has(run(d.path, with(full_keys(), cr.key, &cr)).read_err, "compress_ratios[2] = 4"),
               "compress_ratios that disagree with full_attention_interval are refused at the first layer");
-        const fixture::Kv short_cr = fixture::u32s(p + "attention.compress_ratios", ratios(40, 4, 4));
-        check(has(run(d.path, with(full_keys(), short_cr.key, &short_cr)).read_err, "one entry for each of the 48"),
+        const fixture::Kv short_cr = fixture::u32s(p + "attention.compress_ratios", ratios(cg.n_layers - 8, cg.qsa_interval, (uint64_t) cg.idx_block));
+        check(has(run(d.path, with(full_keys(), short_cr.key, &short_cr)).read_err,
+                  ("one entry for each of the " + std::to_string(cg.n_layers)).c_str()),
               "compress_ratios of another length are refused");
-        std::vector<uint64_t> mixed = ratios(48, 4, 4);
+        std::vector<uint64_t> mixed = ratios(cg.n_layers, cg.qsa_interval, (uint64_t) cg.idx_block);
         mixed[7] = 8;
         const fixture::Kv mx = fixture::u32s(p + "attention.compress_ratios", mixed);
         check(has(run(d.path, with(full_keys(), mx.key, &mx)).read_err, "compress_ratios[7] = 8"),
               "two pooling blocks in one model are refused");
-        // #2396: 48 zeros are a converter's placeholder (orcarouter's Uncensored GGUFs): read as absent, the compiled block stays
-        const fixture::Kv zeros = fixture::u32s(p + "attention.compress_ratios", std::vector<uint64_t>(48, 0));
+        // #2396: N zeros are a converter's placeholder (orcarouter's Uncensored GGUFs): read as absent, the compiled block stays
+        const fixture::Kv zeros = fixture::u32s(p + "attention.compress_ratios", std::vector<uint64_t>((size_t) cg.n_layers, 0));
         const Result z = run(d.path, with(full_keys(), zeros.key, &zeros));
-        check(z.read_err.empty() && z.guard.empty() && z.g.idx_block == 4, "an all-zero compress_ratios list is treated as absent");
-        const fixture::Kv zshort = fixture::u32s(p + "attention.compress_ratios", std::vector<uint64_t>(40, 0));
-        check(has(run(d.path, with(full_keys(), zshort.key, &zshort)).read_err, "one entry for each of the 48"),
+        check(z.read_err.empty() && z.guard.empty() && z.g.idx_block == cg.idx_block, "an all-zero compress_ratios list is treated as absent");
+        const fixture::Kv zshort = fixture::u32s(p + "attention.compress_ratios", std::vector<uint64_t>((size_t) (cg.n_layers - 8), 0));
+        check(has(run(d.path, with(full_keys(), zshort.key, &zshort)).read_err,
+                  ("one entry for each of the " + std::to_string(cg.n_layers)).c_str()),
               "an all-zero list of another length is still refused");
-        std::vector<uint64_t> one_set(48, 0);
-        one_set[3] = 4;                      // a real (but partial) list: layer 7 would be full attention with a 0
+        std::vector<uint64_t> one_set((size_t) cg.n_layers, 0);
+        one_set[3] = (uint64_t) cg.idx_block;  // a real (but partial) list: layer 7 would be full attention with a 0
         const fixture::Kv partial = fixture::u32s(p + "attention.compress_ratios", one_set);
         check(has(run(d.path, with(full_keys(), partial.key, &partial)).read_err, "compress_ratios[7] = 0"),
               "a list with one non-zero entry is checked in full");
-        const fixture::Kv fl = fixture::f32(p + "block_count", 48.0f);
+        const fixture::Kv fl = fixture::f32(p + "block_count", (float) cg.n_layers);
         check(has(run(d.path, with(full_keys(), fl.key, &fl)).read_err, "is not an integer"),
               "a float where a count belongs is refused");
     }
     {
         // a consistent file of another shape reads, and the kernels refuse it naming the key
-        const fixture::Kv bc = fixture::u32(p + "block_count", 40);
-        const fixture::Kv cr = fixture::u32s(p + "attention.compress_ratios", ratios(40, 4, 4));
+        const int64_t other_layers = cg.n_layers == 48 ? 40 : 48;
+        const fixture::Kv bc = fixture::u32(p + "block_count", (uint64_t) other_layers);
+        const fixture::Kv cr = fixture::u32s(p + "attention.compress_ratios", ratios(other_layers, cg.qsa_interval, (uint64_t) cg.idx_block));
         const Result r = run(d.path, with(with(full_keys(), bc.key, &bc), cr.key, &cr));
-        check(r.read_err.empty() && r.g.n_layers == 40 && r.g.n_qsa_layers() == 10, "40 layers read: 10 QSA, 30 GDN");
-        check(r.unsupported == "qwen4exp.block_count = 40, the kernels are compiled for 48" && r.guard == r.unsupported,
-              "  and refused: " + r.unsupported);
+        check(r.read_err.empty() && r.g.n_layers == other_layers && r.g.n_qsa_layers() == other_layers / cg.qsa_interval,
+              "alternate layer count reads cleanly");
+        const std::string want_refuse = "qwen4exp.block_count = " + std::to_string(other_layers) +
+                                        ", the kernels are compiled for " + std::to_string(cg.n_layers);
+        check(r.unsupported == want_refuse && r.guard == r.unsupported, "  and refused: " + r.unsupported);
         const fixture::Kv hd = fixture::u32(p + "attention.key_length", 128), vd = fixture::u32(p + "attention.value_length", 128);
         const Result h = run(d.path, with(with(full_keys(), hd.key, &hd), vd.key, &vd));
         check(h.read_err.empty() && h.g.head_dim == 128 && has(h.guard, "attention.key_length = 128"),
@@ -257,7 +266,7 @@ int main(int argc, char** argv) {
         const fixture::Kv eps = fixture::f32(p + "attention.layer_norm_rms_epsilon", 1e-5f);
         check(has(run(d.path, with(full_keys(), eps.key, &eps)).guard, "layer_norm_rms_epsilon = 1e-05"),
               "an rms epsilon of 1e-5 is refused");
-        const fixture::Kv vocab = fixture::u32(p + "embedding_length", 2560);
+        const fixture::Kv vocab = fixture::u32(p + "embedding_length", (uint64_t) cg.n_embd);
         check(run(d.path, with(full_keys(151936), vocab.key, &vocab)).guard.empty(),
               "another vocabulary size is accepted (the head and embedding take their tensors' shapes)");
         const fixture::Kv arch = fixture::str("general.architecture", "glm5next");
@@ -329,10 +338,9 @@ int main(int argc, char** argv) {
         std::vector<uint64_t> cr_zero = ratios(cg.n_layers, cg.qsa_interval, (uint64_t) cg.idx_block);
         cr_zero.push_back(0);
         const fixture::Kv fcr_z = fixture::u32s(p + "attention.compress_ratios", cr_zero);
-        const std::string err_z = "compress_ratios[" + std::to_string(cg.n_layers) + "] = 0";
-        check(has(run(d.path, with(with(with(base, bc_mtp.key, &bc_mtp), mtp1.key, &mtp1), fcr_z.key, &fcr_z)).read_err,
-                  err_z.c_str()),
-              "compress_ratios with 0 in the MTP slot is refused");
+        const Result rm_zero = run(d.path, with(with(with(base, bc_mtp.key, &bc_mtp), mtp1.key, &mtp1), fcr_z.key, &fcr_z));
+        check(rm_zero.read_err.empty() && rm_zero.guard.empty(),
+              "compress_ratios with 0 placeholder in the MTP slot is accepted");
 
         std::vector<uint64_t> cr_bad = ratios(cg.n_layers, cg.qsa_interval, (uint64_t) cg.idx_block);
         cr_bad.push_back(8);

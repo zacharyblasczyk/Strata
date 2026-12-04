@@ -571,9 +571,11 @@ def expert_layout(model: Model, src: pathlib.Path):
     missing = [n for n in routers if n not in T]
     if missing:
         return "no router for %s" % ", ".join(missing)
-    n_expert = int(T[routers[0]].shape[1])   # router rows = experts kept (pruned models ship < 512)
-    if geo["expert_count"] is not None and n_expert != geo["expert_count"]:
-        return "routers have %d experts, but %s.expert_count is %d" % (n_expert, geo["arch"], geo["expert_count"])
+    if len(T[routers[0]].shape) < 2:
+        return "%s has shape %s, expected 2-D" % (routers[0], tuple(int(d) for d in T[routers[0]].shape))
+    n_expert = int(T[routers[0]].shape[1])   # router rows = experts kept (pruned models ship <= expert_count)
+    if geo["expert_count"] is not None and n_expert > geo["expert_count"]:
+        return "routers have %d experts, exceeding %s.expert_count %d" % (n_expert, geo["arch"], geo["expert_count"])
     if any(int(T[n].shape[1]) != n_expert for n in routers):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"
     layout, lines, offset, n_split = [], [], 0, 0
@@ -857,7 +859,11 @@ def main() -> int:
         if any(w[3] != src for w in model.where.values() if not w[1].name in NOT_IN_PACK):
             print("--base needs a model whose tensors are all in shard 1")
             return 1
-        geo = pack_geometry(model)
+        try:
+            geo = pack_geometry(model)
+        except ValueError as e:
+            print(e)
+            return 1
         if geo["n_mtp"] > 0 or any(merged_splits(t, geo) is not None for t in g.tensors):
             print("--base does not support GGUFs with MTP layers or merged upstream tensors")
             return 1

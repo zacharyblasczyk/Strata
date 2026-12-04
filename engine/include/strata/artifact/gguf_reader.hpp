@@ -992,11 +992,11 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         }
         for (int64_t l = g.n_layers; l < (int64_t) v->count; ++l) {
             const int64_t r = (int64_t) v->items[(size_t) l].u;
-            if (r <= 0 || (block && r != block))
+            if (r < 0 || (r != 0 && block && r != block))
                 return p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
-                       ", expected a positive pooling block" +
+                       ", expected 0 or pooling block" +
                        (block ? " (" + std::to_string(block) + ")" : "") + " for MTP layer";
-            if (!block) block = r;
+            if (r && !block) block = r;
         }
         if (block) g.idx_block = block;
     }

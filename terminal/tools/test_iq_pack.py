@@ -967,5 +967,68 @@ class UpstreamQwen4ExpTests(unittest.TestCase):
             self.assertIn("--base does not support", buf.getvalue())
 
 
+    def test_pruned_router_count_allowed_and_exceeding_rejected(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            root = Path(td)
+            ok_gguf = root / "pruned_ok.gguf"
+            # Declares expert_count=256 in metadata, ships 128 pruned router/expert rows
+            self._write_upstream_gguf(
+                ok_gguf,
+                [
+                    ("blk.0.ffn_gate_inp.weight", np.ones((128, 32), dtype=np.float32), Q.BF16),
+                    ("blk.0.ffn_gate_exps.weight", np.ones((128, 32, 32), dtype=np.float32), Q.Q8_0),
+                    ("blk.0.ffn_up_exps.weight", np.ones((128, 32, 32), dtype=np.float32), Q.Q8_0),
+                    ("blk.0.ffn_down_exps.weight", np.ones((128, 32, 32), dtype=np.float32), Q.Q8_0),
+                ],
+                block_count=2, nextn=1, n_expert=256,
+            )
+            got = iq_pack.expert_layout(iq_pack.Model(ok_gguf), ok_gguf)
+            self.assertIsInstance(got, tuple, f"unexpected error: {got}")
+            self.assertEqual(got[2], 128)
+
+            bad_gguf = root / "exceeds_bad.gguf"
+            self._write_upstream_gguf(
+                bad_gguf,
+                [
+                    ("blk.0.ffn_gate_inp.weight", np.ones((16, 32), dtype=np.float32), Q.BF16),
+                    ("blk.0.ffn_gate_exps.weight", np.ones((16, 32, 32), dtype=np.float32), Q.Q8_0),
+                    ("blk.0.ffn_up_exps.weight", np.ones((16, 32, 32), dtype=np.float32), Q.Q8_0),
+                    ("blk.0.ffn_down_exps.weight", np.ones((16, 32, 32), dtype=np.float32), Q.Q8_0),
+                ],
+                block_count=2, nextn=1, n_expert=8,
+            )
+            err = iq_pack.expert_layout(iq_pack.Model(bad_gguf), bad_gguf)
+            self.assertIsInstance(err, str)
+            self.assertIn("exceeding", err)
+
+    def test_base_catches_invalid_nextn_cleanly(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            root = Path(td)
+            gguf_path = root / "bad_nextn.gguf"
+            self._write_upstream_gguf(
+                gguf_path,
+                [
+                    ("blk.0.ffn_gate_inp.weight", np.ones((8, 32), dtype=np.float32), Q.BF16),
+                    ("blk.0.ffn_gate_exps.weight", np.ones((8, 32, 32), dtype=np.float32), Q.Q8_0),
+                    ("blk.0.ffn_up_exps.weight", np.ones((8, 32, 32), dtype=np.float32), Q.Q8_0),
+                    ("blk.0.ffn_down_exps.weight", np.ones((8, 32, 32), dtype=np.float32), Q.Q8_0),
+                ],
+                block_count=2, nextn=0, n_expert=8,
+            )
+            base_dir = root / "base"
+            out_dir = root / "out"
+            base_dir.mkdir()
+            (base_dir / "manifest.json").write_text(json.dumps({"source": {"shard1": str(gguf_path)}}), encoding="utf-8")
+            (base_dir / "index.txt").write_text("# align 64 pool 0 tensors 0\n", encoding="utf-8")
+            # Call main with an invalid block_count vs nextn by mocking pack_geometry -> ValueError
+            buf = io.StringIO()
+            with patch.object(sys, "argv", ["iq_pack.py", "--gguf", str(gguf_path), "--out", str(out_dir), "--base", str(base_dir)]), \
+                 patch.object(iq_pack, "pack_geometry", side_effect=[{"arch": "qwen4exp", "n_trunk": 1, "n_mtp": 0, "expert_count": 8}, ValueError("bad nextn")]):
+                with contextlib.redirect_stdout(buf):
+                    rc = iq_pack.main()
+            self.assertEqual(rc, 1)
+            self.assertIn("bad nextn", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
