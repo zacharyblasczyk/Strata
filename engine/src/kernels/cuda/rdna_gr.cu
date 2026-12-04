@@ -35,7 +35,7 @@ constexpr int LR = (int) strata::core::kCompiledGeometry.hc_lr;
 constexpr int PR = LR + HC;
 constexpr int H = N / 2;
 constexpr int TH = 256, WV = TH / 32;
-constexpr int HQ = H / 8 / 32;
+constexpr int HQ = (H / 8 / 32) > 0 ? (H / 8 / 32) : 1;
 constexpr int UC = kRdnaGrUpCols;
 constexpr int UB = N / UC;
 constexpr int LU = rdna_gr_lu(LR);
@@ -43,6 +43,10 @@ constexpr bool kRdnaGrGeometrySupported =
     rdna_gr_geometry_supported(strata::core::kCompiledGeometry.n_embd,
                                strata::core::kCompiledGeometry.hc,
                                strata::core::kCompiledGeometry.hc_lr);
+constexpr bool kRdnaGrCanFuseGeometry =
+    rdna_gr_can_fuse_geometry(strata::core::kCompiledGeometry.n_embd,
+                              strata::core::kCompiledGeometry.hc,
+                              strata::core::kCompiledGeometry.hc_lr);
 
 unsigned* g_gr_bar[64] = {};
 int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
@@ -531,24 +535,26 @@ template <int T>
 void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev) {
     if (sb) gpu_stamp(sb, si, st);
     if (m.a[0].s_down != nullptr && m.a[0].s_up != nullptr) {
-        const bool fused_req = gr_fused_requested();
-        constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 168 blocks
-        if (fused_req && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
-            if (g_gr_can_fuse[dev] == 0) {
-                int cus = 0, per = 0;
-                cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
-                (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, rdna_gr_fused<8>, TH, 0);
+        if constexpr (kRdnaGrCanFuseGeometry) {
+            const bool fused_req = gr_fused_requested();
+            constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;
+            if (fused_req && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
+                if (g_gr_can_fuse[dev] == 0) {
+                    int cus = 0, per = 0;
+                    cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
+                    (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, rdna_gr_fused<8>, TH, 0);
 #if defined(_WIN32)
-                constexpr bool kWin = true;
+                    constexpr bool kWin = true;
 #else
-                constexpr bool kWin = false;
+                    constexpr bool kWin = false;
 #endif
-                const PersistentGridPlan plan = compute_safe_persistent_grid(cus, per > 0 ? per : 1, kFusedBlocks, kWin);
-                g_gr_can_fuse[dev] = plan.can_fuse_fixed ? 2 : 1;
-            }
-            if (g_gr_can_fuse[dev] == 2) {
-                rdna_gr_fused<T><<<kFusedBlocks, TH, 0, st>>>(m);
-                return;
+                    const PersistentGridPlan plan = compute_safe_persistent_grid(cus, per > 0 ? per : 1, kFusedBlocks, kWin);
+                    g_gr_can_fuse[dev] = plan.can_fuse_fixed ? 2 : 1;
+                }
+                if (g_gr_can_fuse[dev] == 2) {
+                    rdna_gr_fused<T><<<kFusedBlocks, TH, 0, st>>>(m);
+                    return;
+                }
             }
         }
         rdna_gr_down_a8<T, 2><<<dim3(LR / (2 * WV) + 1, 2 * HC), TH, 0, st>>>(m);
@@ -583,8 +589,28 @@ bool rdna_gr_enabled() {
     return arch_ok[dev] == 2;
 }
 
+template <bool Supported>
+void dispatch_rdna_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev, int n_tok) {
+    if constexpr (!Supported) {
+        (void) m; (void) st; (void) sb; (void) si; (void) dev; (void) n_tok;
+        return;
+    } else {
+        switch (n_tok) {
+            case 1: launch_gr<1>(m, st, sb, si, dev); break;
+            case 2: launch_gr<2>(m, st, sb, si, dev); break;
+            case 3: launch_gr<3>(m, st, sb, si, dev); break;
+            case 4: launch_gr<4>(m, st, sb, si, dev); break;
+            case 5: launch_gr<5>(m, st, sb, si, dev); break;
+            case 6: launch_gr<6>(m, st, sb, si, dev); break;
+            case 7: launch_gr<7>(m, st, sb, si, dev); break;
+            default: launch_gr<8>(m, st, sb, si, dev); break;
+        }
+    }
+}
+
 // Once per card, from the verifier's init (fused_gr_check), outside any stream capture: the fused read's grid barrier word.
 void rdna_gr_init() {
+    if (!kRdnaGrGeometrySupported || !kRdnaGrCanFuseGeometry) return;
     if (!gr_fused_requested()) return;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] != nullptr) return;
@@ -612,16 +638,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
         m.bar = g_gr_bar[dev];
     }
     cudaStream_t st = (cudaStream_t) stream;
-    switch (n_tok) {
-        case 1: launch_gr<1>(m, st, sb, si, dev); break;
-        case 2: launch_gr<2>(m, st, sb, si, dev); break;
-        case 3: launch_gr<3>(m, st, sb, si, dev); break;
-        case 4: launch_gr<4>(m, st, sb, si, dev); break;
-        case 5: launch_gr<5>(m, st, sb, si, dev); break;
-        case 6: launch_gr<6>(m, st, sb, si, dev); break;
-        case 7: launch_gr<7>(m, st, sb, si, dev); break;
-        default: launch_gr<8>(m, st, sb, si, dev); break;
-    }
+    dispatch_rdna_gr<kRdnaGrGeometrySupported>(m, st, sb, si, dev, n_tok);
 }
 
 #else
