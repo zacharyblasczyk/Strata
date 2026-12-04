@@ -2657,9 +2657,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
         const bool native_topk = native_router_enabled() && native_router_topk_supported((int) NE, (int) K);
-        if (dec_batch && n > 1 && w_router != nullptr && !w_router->quantized() && native_topk) {
+        if (dec_batch && n > 1 && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 && native_topk) {
             try {
-                if (w_sgi != nullptr && !w_sgi->quantized())
+                if (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
                                                              logits_ + tb * NE, NE, N, NE, n,
                                                              (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
@@ -2669,7 +2669,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
-            // a router the native one does not take (it is 512 x 10 only: the Coder's 256 experts) for the whole
+            // a router the native one does not take (shapes outside native_router_topk_supported, e.g. 256 x 10) for the whole
             // window in one multi-column BF16 projection and one top-k, bitwise the per-token calls
             // (route_window_parity).  gfx906: ~3 ms of a ~55 ms verify window on 2x MI50; gfx1201 (R9700, Coder
             // IQ1_M, --spec 4): the routing 3.34 -> 1.39 ms a window, decode +9%.  STRATA_ROUTE_PER_TOKEN=1 or
@@ -2684,7 +2684,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
-        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && !w_router->quantized() && native_topk), (long) sg_ready, (long) (g_route_prior() > 0.0f));
+        strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 && native_topk), (long) sg_ready, (long) (g_route_prior() > 0.0f));
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
         // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000

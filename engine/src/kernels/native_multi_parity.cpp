@@ -103,58 +103,72 @@ int main(int argc, char**) {
         bad += sup_bad;
 
         const char* names[] = {"normal", "ties", "NaN"};
-        for (int mode = 0; mode < 3; ++mode) {
-            int mode_bad = 0, cases = 0;
-            for (int n = 1; n <= 19; ++n) {
-                const int NE = 256, K = 8;
-                std::vector<float> lg((size_t) n * NE);
-                for (auto& v : lg) v = gauss(rng) * 2.0f;
-                if (mode == 1)
-                    for (size_t i = 0; i < lg.size(); ++i) lg[i] = (float) (int) (lg[i] * 2.0f) * 0.5f;
-                if (mode == 2)
-                    for (int t = 0; t < n; ++t) lg[(size_t) t * NE + (size_t) (rng() % NE)] = std::nanf("");
-                float* d_l = up(lg);
-                int32_t *d_i, *d_ir;
-                float *d_w, *d_wr;
-                check(cudaMalloc(&d_i, (size_t) n * K * 4), "i256");
-                check(cudaMalloc(&d_ir, (size_t) n * K * 4), "ir256");
-                check(cudaMalloc(&d_w, (size_t) n * K * 4), "w256");
-                check(cudaMalloc(&d_wr, (size_t) n * K * 4), "wr256");
-                native_router_topk(d_l, d_i, d_w, NE, K, n, st);
-                for (int t = 0; t < n; ++t)
-                    native_router_topk(d_l + (size_t) t * NE, d_ir + t * K, d_wr + t * K, NE, K, 1, st);
-                check(cudaDeviceSynchronize(), "sync256");
-                const auto i1 = down(d_i, (size_t) n * K), i2 = down(d_ir, (size_t) n * K);
-                const auto w1 = down(d_w, (size_t) n * K), w2 = down(d_wr, (size_t) n * K);
-                ++cases;
-                if (std::memcmp(i1.data(), i2.data(), i1.size() * 4) != 0 ||
-                    std::memcmp(w1.data(), w2.data(), w1.size() * 4) != 0) {
-                    std::printf("    *** native_router_topk(256,8) multi != single n=%d (%s) ***\n", n, names[mode]);
-                    ++mode_bad;
-                }
-                if (mode != 2) {
-                    for (int t = 0; t < n; ++t) {
-                        std::vector<int> ord(NE);
-                        for (int idx = 0; idx < NE; ++idx) ord[idx] = idx;
-                        const float* row = lg.data() + (size_t) t * NE;
-                        std::sort(ord.begin(), ord.end(), [&](int a, int b) {
-                            return row[a] != row[b] ? row[a] > row[b] : a < b;
-                        });
-                        double sum = 0;
-                        for (int j = 0; j < K; ++j) sum += std::exp((double) row[ord[j]] - row[ord[0]]);
-                        for (int j = 0; j < K; ++j) {
-                            const double want = std::exp((double) row[ord[j]] - row[ord[0]]) / sum;
-                            if (i1[(size_t) t * K + j] != ord[j] || std::fabs(w1[(size_t) t * K + j] - want) > 1e-5)
-                                ++mode_bad;
+        const int cfgs[2][2] = {{256, 8}, {512, 10}};
+        for (int c = 0; c < 2; ++c) {
+            const int NE = cfgs[c][0], K = cfgs[c][1];
+            for (int mode = 0; mode < 3; ++mode) {
+                int mode_bad = 0, cases = 0;
+                for (int n = 1; n <= 19; ++n) {
+                    std::vector<float> lg((size_t) n * NE);
+                    for (auto& v : lg) v = gauss(rng) * 2.0f;
+                    if (mode == 1)
+                        for (size_t i = 0; i < lg.size(); ++i) lg[i] = (float) (int) (lg[i] * 2.0f) * 0.5f;
+                    if (mode == 2)
+                        for (int t = 0; t < n; ++t) lg[(size_t) t * NE + (size_t) (rng() % NE)] = std::nanf("");
+                    float* d_l = up(lg);
+                    int32_t *d_i, *d_ir;
+                    float *d_w, *d_wr;
+                    check(cudaMalloc(&d_i, (size_t) n * K * 4), "i_topk");
+                    check(cudaMalloc(&d_ir, (size_t) n * K * 4), "ir_topk");
+                    check(cudaMalloc(&d_w, (size_t) n * K * 4), "w_topk");
+                    check(cudaMalloc(&d_wr, (size_t) n * K * 4), "wr_topk");
+                    native_router_topk(d_l, d_i, d_w, NE, K, n, st);
+                    for (int t = 0; t < n; ++t)
+                        native_router_topk(d_l + (size_t) t * NE, d_ir + t * K, d_wr + t * K, NE, K, 1, st);
+                    check(cudaDeviceSynchronize(), "sync_topk");
+                    const auto i1 = down(d_i, (size_t) n * K), i2 = down(d_ir, (size_t) n * K);
+                    const auto w1 = down(d_w, (size_t) n * K), w2 = down(d_wr, (size_t) n * K);
+                    ++cases;
+                    if (std::memcmp(i1.data(), i2.data(), i1.size() * 4) != 0 ||
+                        std::memcmp(w1.data(), w2.data(), w1.size() * 4) != 0) {
+                        std::printf("    *** native_router_topk(%d,%d) multi != single n=%d (%s) ***\n", NE, K, n, names[mode]);
+                        ++mode_bad;
+                    }
+                    if (NE == 512 && K == 10 && n == 1) {
+                        native_router_top10(d_l, d_ir, d_wr, st);
+                        check(cudaDeviceSynchronize(), "sync512_1");
+                        const auto ir512 = down(d_ir, (size_t) K);
+                        const auto wr512 = down(d_wr, (size_t) K);
+                        if (std::memcmp(i1.data(), ir512.data(), ir512.size() * 4) != 0 ||
+                            std::memcmp(w1.data(), wr512.data(), wr512.size() * 4) != 0) {
+                            std::printf("    *** native_router_topk(512,10) != native_router_top10 (%s) ***\n", names[mode]);
+                            ++mode_bad;
                         }
                     }
+                    if (mode != 2) {
+                        for (int t = 0; t < n; ++t) {
+                            std::vector<int> ord(NE);
+                            for (int idx = 0; idx < NE; ++idx) ord[idx] = idx;
+                            const float* row = lg.data() + (size_t) t * NE;
+                            std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+                                return row[a] != row[b] ? row[a] > row[b] : a < b;
+                            });
+                            double sum = 0;
+                            for (int j = 0; j < K; ++j) sum += std::exp((double) row[ord[j]] - row[ord[0]]);
+                            for (int j = 0; j < K; ++j) {
+                                const double want = std::exp((double) row[ord[j]] - row[ord[0]]) / sum;
+                                if (i1[(size_t) t * K + j] != ord[j] || std::fabs(w1[(size_t) t * K + j] - want) > 1e-5)
+                                    ++mode_bad;
+                            }
+                        }
+                    }
+                    cudaFree(d_l); cudaFree(d_i); cudaFree(d_ir); cudaFree(d_w); cudaFree(d_wr);
                 }
-                cudaFree(d_l); cudaFree(d_i); cudaFree(d_ir); cudaFree(d_w); cudaFree(d_wr);
+                char label[96];
+                std::snprintf(label, sizeof(label), "router topk(%d,%d) multi == single/ref, %s", NE, K, names[mode]);
+                std::printf("  %-52s %s (%d cases)\n", label, mode_bad ? "*** NO ***" : "bitwise", cases);
+                bad += mode_bad;
             }
-            std::printf("  %-52s %s (%d cases)\n",
-                        (std::string("router topk(256,8) multi == single/ref, ") + names[mode]).c_str(),
-                        mode_bad ? "*** NO ***" : "bitwise", cases);
-            bad += mode_bad;
         }
     }
 
