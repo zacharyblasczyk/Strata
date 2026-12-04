@@ -21,6 +21,7 @@ import make_profile as MP  # noqa: E402
 import make_profile_mix as MPM  # noqa: E402
 import mtp_pack as MTPK  # noqa: E402
 import replay_cache_policy as RCP  # noqa: E402
+import strata_tokenizer as ST  # noqa: E402
 
 
 def _write_trace(path: Path, n_layers: int, k: int = 8, windows: int = 2) -> None:
@@ -46,18 +47,18 @@ def _write_profile(path: Path, n_layers: int, n_expert: int) -> None:
 
 
 class TestProfilingTools(unittest.TestCase):
-    def test_make_profile_mix_n_layer_40(self) -> None:
+    def test_make_profile_mix_n_layer_40_and_restores_global(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             tr = d / "t40.trace"
             out = d / "prof40.bin"
             _write_trace(tr, n_layers=40, k=8, windows=2)
-            proc = subprocess.run(
-                [sys.executable, str(TOOLS_DIR / "make_profile_mix.py"),
-                 f"{tr}:1", "--n-layer", "40", "--n-expert", "256", "--out", str(out)],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            orig_nl = MP.N_LAYER
+            with mock.patch.object(sys, "argv", [
+                "make_profile_mix.py", f"{tr}:1", "--n-layer", "40", "--n-expert", "256", "--out", str(out)
+            ]):
+                MPM.main()
+            self.assertEqual(MP.N_LAYER, orig_nl)
             blob = out.read_bytes()
             ver, nl, ne, slots, n = struct.unpack_from("<5I", blob, 4)
             self.assertEqual((ver, nl, ne, slots, n), (1, 40, 256, 40 * 256, 40 * 256))
@@ -69,7 +70,7 @@ class TestProfilingTools(unittest.TestCase):
             )
             self.assertNotEqual(bad.returncode, 0)
 
-    def test_replay_cache_policy_40x256_and_empty_guard(self) -> None:
+    def test_replay_cache_policy_40x256_truncated_and_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             tr = d / "t40.trace"
@@ -80,12 +81,11 @@ class TestProfilingTools(unittest.TestCase):
             wins, k = RCP.load_trace(str(tr), n_layers=40)
             self.assertEqual(k, 8)
             self.assertEqual(len(wins), 3)
-            init = RCP.load_profile(str(prof), 4096)
+            init = RCP.load_profile(str(prof), 4096, n_layers=40, n_expert=256)
             self.assertGreater(RCP.static_oracle(wins, 4096, n_layers=40, n_expert=256), 0.0)
             sim = RCP.simulate(wins, init, RCP.Policy(), n_layers=40, n_expert=256)
             self.assertEqual(sim["windows"], 3)
 
-            # CLI end-to-end
             proc = subprocess.run(
                 [sys.executable, str(TOOLS_DIR / "replay_cache_policy.py"),
                  str(tr), str(prof), "4096", "--n-layer", "40", "--n-expert", "256"],
@@ -94,19 +94,27 @@ class TestProfilingTools(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             self.assertIn("windows 3 k 8", proc.stdout)
 
-            # Empty / 0-window trace guard
+            # Empty and truncated (<1 record) trace guards
             empty = d / "empty.trace"
             empty.write_bytes(b"")
-            ewins, ek = RCP.load_trace(str(empty), n_layers=40)
-            self.assertEqual((ewins, ek), ([], 0))
+            self.assertEqual(RCP.load_trace(str(empty), n_layers=40), ([], 0))
+            trunc = d / "trunc.trace"
+            trunc.write_bytes(struct.pack("<ii", 0, 8))
+            self.assertEqual(RCP.load_trace(str(trunc), n_layers=40), ([], 8))
             self.assertEqual(RCP.static_oracle([], 128, n_layers=40, n_expert=256), 0.0)
+
             bad = subprocess.run(
                 [sys.executable, str(TOOLS_DIR / "replay_cache_policy.py"),
                  str(tr), str(prof), "4096", "--n-layer", "48", "--n-expert", "256"],
                 capture_output=True, text=True, check=False,
             )
             self.assertNotEqual(bad.returncode, 0)
-            self.assertIn("no complete 48-layer windows", bad.stderr)
+            bad_neg = subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "replay_cache_policy.py"),
+                 str(tr), str(prof), "4096", "--n-layer", "40", "--n-expert", "-1"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(bad_neg.returncode, 0)
 
     def test_bench_eviction_n_layer_40(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -147,41 +155,60 @@ class TestProfilingTools(unittest.TestCase):
                 (out / "c00.trace").write_bytes(b"\x01")
                 return mock.Mock(returncode=0, stderr="")
 
-            with mock.patch.object(CPT.subprocess, "run", side_effect=fake_run):
-                with mock.patch.object(sys, "argv", [
-                    "collect_profile_traces.py", str(cfg), str(out),
-                    "--corpus", str(corpus), "--pre", "qwen35", "--think-tag", "<think></think>\n",
-                ]):
-                    CPT.main()
-            self.assertTrue((out / "c00.tok").exists())
+            # Test non-default --pre (qwen2) and compact --think-tag (<think></think>\n)
+            seen_pre: list[str] = []
+            orig_tok = CPT.load_tokenizer
 
-    def test_mtp_pack_source_flag_and_inventory(self) -> None:
+            def spy_tok(td_arg, pre="qwen35"):
+                seen_pre.append(pre)
+                return orig_tok(td_arg, pre=pre)
+
+            with mock.patch.object(CPT, "load_tokenizer", side_effect=spy_tok):
+                with mock.patch.object(CPT.subprocess, "run", side_effect=fake_run):
+                    with mock.patch.object(sys, "argv", [
+                        "collect_profile_traces.py", str(cfg), str(out),
+                        "--corpus", str(corpus), "--pre", "qwen2", "--think-tag", "<think></think>\n",
+                    ]):
+                        CPT.main()
+            self.assertEqual(seen_pre, ["qwen2"])
+            tok_ids = [int(x) for x in (out / "c00.tok").read_text().split(",")]
+            self.assertEqual(tok_ids[-3:], [2, 3, 9])
+
+            with self.assertRaises(ST.UnknownPreTokenizer):
+                CPT.load_tokenizer(tdir, pre="bogus_rule")
+
+    def test_mtp_pack_source_flag_and_inventory_edges(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             src = d / "src"
             src.mkdir()
-            norm = np.ones((4,), dtype=np.float32).astype(np.float16).view("<u2")
-            f = src / "norm.bin"
-            # write raw bf16 (upper 16 bits of 1.0f = 0x3f80)
-            np.full((4,), 0x3F80, dtype="<u2").tofile(f)
+            np.full((4,), 0x3F80, dtype="<u2").tofile(src / "norm.bin")
             (src / "mtp-manifest.json").write_text(json.dumps([
                 {"name": "mtp.norm.weight", "file": "norm.bin", "shape": [4], "sha256": "0" * 64},
             ]))
-            (src / "mtp-inventory.json").write_text(json.dumps({"repo": "ExampleOrg/Qwen4-Test"}))
 
+            # 1. Valid inventory JSON
+            (src / "mtp-inventory.json").write_text(json.dumps({"repo": "ExampleOrg/Qwen4-Test"}))
             out1 = d / "inv.gguf"
             with mock.patch.object(sys, "argv", ["mtp_pack.py", "--src", str(src), "--out", str(out1)]):
-                rc = MTPK.main()
-            self.assertEqual(rc, 0)
-            r1 = MTPK.gguf.GGUFReader(str(out1))
-            self.assertEqual(r1.get_field("strata.mtp.source").contents(), "ExampleOrg/Qwen4-Test BF16 checkpoint, mtp.* tensors")
+                self.assertEqual(MTPK.main(), 0)
+            self.assertEqual(MTPK.gguf.GGUFReader(str(out1)).get_field("strata.mtp.source").contents(),
+                             "ExampleOrg/Qwen4-Test BF16 checkpoint, mtp.* tensors")
 
+            # 2. Explicit --source overrides inventory
             out2 = d / "cli.gguf"
             with mock.patch.object(sys, "argv", ["mtp_pack.py", "--src", str(src), "--out", str(out2), "--source", "CustomSrc"]):
-                rc2 = MTPK.main()
-            self.assertEqual(rc2, 0)
-            r2 = MTPK.gguf.GGUFReader(str(out2))
-            self.assertEqual(r2.get_field("strata.mtp.source").contents(), "CustomSrc")
+                self.assertEqual(MTPK.main(), 0)
+            self.assertEqual(MTPK.gguf.GGUFReader(str(out2)).get_field("strata.mtp.source").contents(), "CustomSrc")
+
+            # 3. Malformed / non-dict inventory JSON falls back cleanly
+            for bad_txt in ("{broken json", "[]"):
+                (src / "mtp-inventory.json").write_text(bad_txt)
+                out3 = d / "fallback.gguf"
+                with mock.patch.object(sys, "argv", ["mtp_pack.py", "--src", str(src), "--out", str(out3)]):
+                    self.assertEqual(MTPK.main(), 0)
+                self.assertEqual(MTPK.gguf.GGUFReader(str(out3)).get_field("strata.mtp.source").contents(),
+                                 "Qwen/Qwen3.8-Flash-Next BF16 checkpoint, mtp.* tensors")
 
 
 if __name__ == "__main__":

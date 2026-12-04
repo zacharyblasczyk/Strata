@@ -184,10 +184,13 @@ def main() -> int:
     source = a.source
     if source is None:
         inv_path = src / "mtp-inventory.json"
-        if inv_path.exists():
-            inv = json.loads(inv_path.read_text())
-            repo_id = inv.get("repo")
-            if repo_id:
+        if inv_path.is_file():
+            try:
+                inv = json.loads(inv_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                inv = None
+            repo_id = inv.get("repo") if isinstance(inv, dict) else None
+            if isinstance(repo_id, str) and repo_id:
                 source = f"{repo_id} BF16 checkpoint, mtp.* tensors"
         if not source:
             source = "Qwen/Qwen3.8-Flash-Next BF16 checkpoint, mtp.* tensors"

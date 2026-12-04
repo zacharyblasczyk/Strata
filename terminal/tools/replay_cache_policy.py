@@ -22,6 +22,8 @@ def load_trace(path, n_layers=NL):
     if k <= 0:
         return [], 0
     rec = 2 + 2 * k
+    if len(raw) < rec:
+        return [], k
     raw = raw[: (len(raw) // rec) * rec].reshape(-1, rec)
     layer = raw[:, 0]
     ids = raw[:, 2:2 + k]
@@ -44,13 +46,18 @@ def load_trace(path, n_layers=NL):
     return [w for w in windows if len(w) == n_layers], k
 
 
-def load_profile(path, slots):
+def load_profile(path, slots, n_layers=None, n_expert=None):
     with open(path, "rb") as f:
-        assert f.read(4) == b"STRP"
+        if f.read(4) != b"STRP":
+            raise ValueError(f"{path}: not a Strata profile")
         hdr = np.frombuffer(f.read(20), dtype=np.uint32)
-        n_ranked = int(hdr[4])
+        pnl, pne, n_ranked = int(hdr[1]), int(hdr[2]), int(hdr[4])
+        if n_layers is not None and pnl != n_layers:
+            raise ValueError(f"{path}: profile has {pnl} layers, expected {n_layers}")
+        if n_expert is not None and pne != n_expert:
+            raise ValueError(f"{path}: profile has {pne} experts, expected {n_expert}")
         pairs = np.frombuffer(f.read(4 * n_ranked), dtype=np.uint16).reshape(-1, 2)
-    return pairs[:slots]
+    return pairs[:max(0, slots)]
 
 
 class Policy:
@@ -129,20 +136,33 @@ def static_oracle(windows, slots, n_layers=NL, n_expert=NE):
 
 
 if __name__ == "__main__":
-    tr, prof, slots = sys.argv[1], sys.argv[2], int(sys.argv[3])
+    import argparse
 
-    def opt(name, default, cast=float):
-        return cast(sys.argv[sys.argv.index(name) + 1]) if name in sys.argv else default
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("trace")
+    ap.add_argument("profile")
+    ap.add_argument("slots", type=int)
+    ap.add_argument("--every", type=int, default=4)
+    ap.add_argument("--decay", type=float, default=0.7)
+    ap.add_argument("--swaps", type=int, default=96)
+    ap.add_argument("--margin", type=float, default=1.5)
+    ap.add_argument("--mincand", type=float, default=2.0)
+    ap.add_argument("--n-layer", type=int, default=NL)
+    ap.add_argument("--n-expert", type=int, default=NE)
+    a = ap.parse_args()
+    if a.n_layer <= 0 or a.n_expert <= 0 or a.slots < 0:
+        ap.error("--n-layer and --n-expert must be positive, slots non-negative")
 
-    nl = opt("--n-layer", NL, int)
-    ne = opt("--n-expert", NE, int)
-    pol = Policy(every=opt("--every", 4, int), decay=opt("--decay", 0.7), swaps=opt("--swaps", 96, int),
-                 margin=opt("--margin", 1.5), mincand=opt("--mincand", 2.0))
-    windows, k = load_trace(tr, n_layers=nl)
+    nl, ne, slots = a.n_layer, a.n_expert, a.slots
+    pol = Policy(every=a.every, decay=a.decay, swaps=a.swaps, margin=a.margin, mincand=a.mincand)
+    windows, k = load_trace(a.trace, n_layers=nl)
     if not windows:
-        raise SystemExit(f"no complete {nl}-layer windows in {tr}")
+        raise SystemExit(f"no complete {nl}-layer windows in {a.trace}")
     print("windows", len(windows), "k", k, "tokens/window", np.mean([len(w[0][1]) for w in windows]))
-    init = load_profile(prof, slots)
+    try:
+        init = load_profile(a.profile, slots, n_layers=nl, n_expert=ne)
+    except ValueError as e:
+        raise SystemExit(str(e))
     print("static oracle (top-%d by this trace's own counts): %.4f" % (slots, static_oracle(windows, slots, n_layers=nl, n_expert=ne)))
     base = simulate(windows, init, Policy(every=10**9), n_layers=nl, n_expert=ne)
     print("profile only, no adaptation: %.4f" % base["share"])

@@ -33,33 +33,37 @@ def main():
     a = ap.parse_args()
     if a.n_layer <= 0:
         ap.error("--n-layer must be positive")
+    orig_nl = mp.N_LAYER
     mp.N_LAYER = a.n_layer
-    ne = a.n_expert
-    score = defaultdict(float)
-    for spec in a.traces:
-        path, weight = spec, 1.0
-        head, sep, tail = spec.rpartition(":")
-        if sep:   # TRACE:WEIGHT (a Windows drive letter's colon is not followed by a number)
-            try:
-                path, weight = head, float(tail)
-            except ValueError:
-                pass
-        freq = mp.read_trace(path, ne)
-        total = float(sum(freq.values()))
-        if total <= 0:
-            print(f"{path}: empty trace, skipped")
-            continue
-        for p, c in freq.items():
-            score[p] += weight * c / total
-    ranked = [p for p, _ in sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))]
-    seen = set(ranked)
-    for e in range(ne):          # the fill, as make_profile.py: the pairs no trace used
-        for layer in range(mp.N_LAYER):
-            if (layer, e) not in seen:
-                ranked.append((layer, e))
-    mp.write_profile(a.out, ranked, ne)
-    assert mp.read_profile(a.out, ne) == ranked, "the profile did not survive the round trip"
-    print(f"wrote {a.out}: {len(ranked)} ranked pairs, {len(score)} from {len(a.traces)} traces")
+    try:
+        ne = a.n_expert
+        score = defaultdict(float)
+        for spec in a.traces:
+            path, weight = spec, 1.0
+            head, sep, tail = spec.rpartition(":")
+            if sep:   # TRACE:WEIGHT (a Windows drive letter's colon is not followed by a number)
+                try:
+                    path, weight = head, float(tail)
+                except ValueError:
+                    pass
+            freq = mp.read_trace(path, ne)
+            total = float(sum(freq.values()))
+            if total <= 0:
+                print(f"{path}: empty trace, skipped")
+                continue
+            for p, c in freq.items():
+                score[p] += weight * c / total
+        ranked = [p for p, _ in sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))]
+        seen = set(ranked)
+        for e in range(ne):          # the fill, as make_profile.py: the pairs no trace used
+            for layer in range(mp.N_LAYER):
+                if (layer, e) not in seen:
+                    ranked.append((layer, e))
+        mp.write_profile(a.out, ranked, ne)
+        assert mp.read_profile(a.out, ne) == ranked, "the profile did not survive the round trip"
+        print(f"wrote {a.out}: {len(ranked)} ranked pairs, {len(score)} from {len(a.traces)} traces")
+    finally:
+        mp.N_LAYER = orig_nl
 
 
 if __name__ == "__main__":
