@@ -367,13 +367,16 @@ def main(argv=None):
     p.add_argument("--decay-window", type=int, default=65536,
                    help="lfu-decay: lookups between table-wide halvings (default: 65536)")
     p.add_argument("--prefill", help="profile.bin to start from (the engine's --expert-profile start)")
+    p.add_argument("--n-layer", type=int, default=N_LAYER, help="routing layers (default: 48; q4_lite is 40)")
     p.add_argument("--n-expert", type=int, default=N_EXPERT, help="experts per layer (default: 512)")
     p.add_argument("--csv", help="also write the results to this CSV file")
     a = p.parse_args(argv)
+    if a.n_layer <= 0:
+        p.error("--n-layer must be positive")
 
     codes = array("I")
     for t in a.traces:
-        codes.extend(read_trace(t, a.n_expert))
+        codes.extend(read_trace(t, a.n_expert, a.n_layer))
     if not codes:
         raise SystemExit("no usable lookups in the trace(s)")
     slots_list = [int(s) for s in a.slots.split(",")]
@@ -381,7 +384,15 @@ def main(argv=None):
     unknown = set(policy_names) - set(POLICIES)
     if unknown:
         raise SystemExit(f"unknown policies: {', '.join(sorted(unknown))} (have: {', '.join(POLICIES)})")
-    prefill = MP.read_profile(a.prefill, a.n_expert) if a.prefill else None
+    if a.prefill:
+        orig_nl = MP.N_LAYER
+        MP.N_LAYER = a.n_layer
+        try:
+            prefill = MP.read_profile(a.prefill, a.n_expert)
+        finally:
+            MP.N_LAYER = orig_nl
+    else:
+        prefill = None
 
     scope = "per-layer" if a.per_layer else "global"
     distinct = len(set(codes))
@@ -393,7 +404,7 @@ def main(argv=None):
         print("note: the distinct pairs fit in every slot count given - fill-only cannot be beaten "
               "on this trace; use a longer trace or fewer slots to see policy differences")
 
-    rows = run(codes, N_LAYER, a.n_expert, slots_list, a.per_layer, policy_names,
+    rows = run(codes, a.n_layer, a.n_expert, slots_list, a.per_layer, policy_names,
                a.windows, a.decay_window, prefill)
     report(rows, a.windows)
     if a.csv:

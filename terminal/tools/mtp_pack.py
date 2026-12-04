@@ -175,13 +175,25 @@ def main() -> int:
     ap.add_argument("--src", required=True, help="directory written by tools/mtp_fetch.py fetch")
     ap.add_argument("--experts", choices=sorted(QUANT), default="q2_0")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--source", default=None,
+                    help="provenance string for strata.mtp.source (default: mtp-inventory.json repo or Flash-Next)")
     ap.add_argument("--check-experts", type=int, default=8, help="experts per tensor used for the error report")
     a = ap.parse_args()
     src = Path(a.src)
     manifest = json.loads((src / "mtp-manifest.json").read_text())
+    source = a.source
+    if source is None:
+        inv_path = src / "mtp-inventory.json"
+        if inv_path.exists():
+            inv = json.loads(inv_path.read_text())
+            repo_id = inv.get("repo")
+            if repo_id:
+                source = f"{repo_id} BF16 checkpoint, mtp.* tensors"
+        if not source:
+            source = "Qwen/Qwen3.8-Flash-Next BF16 checkpoint, mtp.* tensors"
     fn, qtype, block, block_bytes = QUANT[a.experts]
     w = gguf.GGUFWriter(a.out, "qwen4exp-mtp")
-    w.add_string("strata.mtp.source", "Qwen/Qwen3.8-Flash-Next BF16 checkpoint, mtp.* tensors")
+    w.add_string("strata.mtp.source", source)
     w.add_string("strata.mtp.source_sha256", hashlib.sha256(
         json.dumps({t["name"]: t["sha256"] for t in manifest}, sort_keys=True).encode()).hexdigest())
     w.add_string("strata.mtp.expert_format", a.experts)

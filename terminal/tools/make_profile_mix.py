@@ -28,8 +28,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("traces", nargs="+", help="TRACE or TRACE:WEIGHT")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--n-layer", type=int, default=mp.N_LAYER, help="routing layers (default: 48; q4_lite is 40)")
     ap.add_argument("--n-expert", type=int, default=mp.N_EXPERT)
     a = ap.parse_args()
+    if a.n_layer <= 0:
+        ap.error("--n-layer must be positive")
+    mp.N_LAYER = a.n_layer
     ne = a.n_expert
     score = defaultdict(float)
     for spec in a.traces:

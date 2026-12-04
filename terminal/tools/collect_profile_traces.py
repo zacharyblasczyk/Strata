@@ -28,14 +28,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import strata_tokenizer as ST  # noqa: E402
 
 
-def load_tokenizer(tdir):
+def load_tokenizer(tdir, pre="qwen35"):
     tdir = Path(tdir)
     vocab = json.loads((tdir / "vocab.json").read_text(encoding="utf-8"))
     toks = [None] * len(vocab)
     for t, i in vocab.items():
         toks[i] = t
     return ST.Tokenizer(toks, (tdir / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                        json.loads((tdir / "token_type.json").read_text()))
+                        json.loads((tdir / "token_type.json").read_text()), pre=pre)
 
 
 def drop(args, flag, with_value=False):
@@ -54,9 +54,12 @@ def main():
     ap.add_argument("--max-new", type=int, default=250)
     ap.add_argument("--mode", choices=("usage", "routing"), default="usage")
     ap.add_argument("--only", help="comma-separated prompt numbers (default all)")
+    ap.add_argument("--pre", default="qwen35", help="tokenizer.ggml.pre rule passed to Tokenizer (default: qwen35)")
+    ap.add_argument("--think-tag", default="<think>\n\n</think>\n\n",
+                    help="assistant opening tag after <|im_start|>assistant\\n (default: <think>\\n\\n</think>\\n\\n)")
     a = ap.parse_args()
     cfg = json.load(open(a.config, encoding="utf-8-sig"))
-    tok = load_tokenizer(cfg["tokenizer"])
+    tok = load_tokenizer(cfg["tokenizer"], pre=a.pre)
     corpus = json.load(open(a.corpus, encoding="utf-8"))
     out = Path(a.outdir)
     out.mkdir(parents=True, exist_ok=True)
@@ -70,7 +73,7 @@ def main():
         trace = out / f"c{n:02d}.trace"
         if trace.exists() and trace.stat().st_size > 0:
             continue
-        ids = tok.encode(f"<|im_start|>user\n{c['p']}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        ids = tok.encode(f"<|im_start|>user\n{c['p']}<|im_end|>\n<|im_start|>assistant\n{a.think_tag}",
                          parse_special=True)
         tf = out / f"c{n:02d}.tok"
         tf.write_text(",".join(str(i) for i in ids))
