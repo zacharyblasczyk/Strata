@@ -567,6 +567,25 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     rdna_gr_up<T><<<UB, TH, 0, st>>>(m);
 }
 
+template <bool Supported>
+void dispatch_rdna_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev, int n_tok) {
+    if constexpr (!Supported) {
+        (void) m; (void) st; (void) sb; (void) si; (void) dev; (void) n_tok;
+        return;
+    } else {
+        switch (n_tok) {
+            case 1: launch_gr<1>(m, st, sb, si, dev); break;
+            case 2: launch_gr<2>(m, st, sb, si, dev); break;
+            case 3: launch_gr<3>(m, st, sb, si, dev); break;
+            case 4: launch_gr<4>(m, st, sb, si, dev); break;
+            case 5: launch_gr<5>(m, st, sb, si, dev); break;
+            case 6: launch_gr<6>(m, st, sb, si, dev); break;
+            case 7: launch_gr<7>(m, st, sb, si, dev); break;
+            default: launch_gr<8>(m, st, sb, si, dev); break;
+        }
+    }
+}
+
 }  // namespace
 
 bool rdna_gr_enabled() {
@@ -587,25 +606,6 @@ bool rdna_gr_enabled() {
                         (gfx_arch_is_gfx11_wmma(p.gcnArchName) || gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
     }
     return arch_ok[dev] == 2;
-}
-
-template <bool Supported>
-void dispatch_rdna_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev, int n_tok) {
-    if constexpr (!Supported) {
-        (void) m; (void) st; (void) sb; (void) si; (void) dev; (void) n_tok;
-        return;
-    } else {
-        switch (n_tok) {
-            case 1: launch_gr<1>(m, st, sb, si, dev); break;
-            case 2: launch_gr<2>(m, st, sb, si, dev); break;
-            case 3: launch_gr<3>(m, st, sb, si, dev); break;
-            case 4: launch_gr<4>(m, st, sb, si, dev); break;
-            case 5: launch_gr<5>(m, st, sb, si, dev); break;
-            case 6: launch_gr<6>(m, st, sb, si, dev); break;
-            case 7: launch_gr<7>(m, st, sb, si, dev); break;
-            default: launch_gr<8>(m, st, sb, si, dev); break;
-        }
-    }
 }
 
 // Once per card, from the verifier's init (fused_gr_check), outside any stream capture: the fused read's grid barrier word.
