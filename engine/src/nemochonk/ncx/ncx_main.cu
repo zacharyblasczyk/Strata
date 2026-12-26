@@ -491,6 +491,7 @@ struct Engine {
     // Admission reads a sequence in prefill_slot. During a decode tick each row
     // belongs to a different sequence, even if its neighbours have just finished.
     int batch_slots = 1, prefill_slot = 0;
+    std::function<bool(int)> reclaim_idle;  // installed only during continuous serving
     bool batch_decode = false;
     int row_slot[NCX_MAX_SLOTS]{}, row_pos[NCX_MAX_SLOTS]{};
     ncx::KvArena extra_kv[NCX_MAX_SLOTS - 1];
@@ -863,7 +864,7 @@ struct Engine {
     void clear_slot(int slot);
     void shrink_hot_pool_for_kv(size_t want_free);
     void restore_hot_pool_after_kv();
-    void trim_slot(int i, int keep = 0);
+    void trim_slot(int i, int keep = 0, bool restore = true);
     int cpu_threads = -1, cpu_admit = 3;
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
@@ -3374,9 +3375,19 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
     }
 }
 
+static constexpr size_t KV_HEADROOM = 128ull << 20;
+
 void Engine::restore_hot_pool_after_kv() {
     if (!pool_elastic || tier.nhot_active >= tier.nhot) return;
-    const size_t mapped = pool_arena.grow_to(pool_arena.reserved_bytes());
+    size_t target = pool_arena.reserved_bytes();
+    if (batch_slots > 1) {
+        size_t fb = 0, tb = 0;
+        ncx_mem_info(&fb, &tb);
+        if (fb <= KV_HEADROOM) return;
+        const size_t gran = pool_arena.granule();
+        target = std::min(target, pool_arena.mapped_bytes() + (fb - KV_HEADROOM) / gran * gran);
+    }
+    const size_t mapped = pool_arena.grow_to(target);
     int nh = tier.nhot_active;
     while (nh < tier.nhot && tier.slot_off[(size_t)nh] + tier.slot_cap[(size_t)nh] <= mapped) ++nh;
     if (nh > tier.nhot_active) {
@@ -3388,21 +3399,26 @@ void Engine::restore_hot_pool_after_kv() {
 }
 
 bool Engine::ensure_kv_for(int tokens, int slot) {
-    auto& arena = slot_kv(slot < 0 ? prefill_slot : slot);
+    const int owner = slot < 0 ? prefill_slot : slot;
+    auto& arena = slot_kv(owner);
     if (!kv_elastic) return true;
     const size_t need_kv = arena.bytes_needed((size_t)tokens);
     if (need_kv > 0) {
-        const size_t margin = 128ull << 20;
+        const size_t margin = KV_HEADROOM;
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
         if (fb < need_kv + margin && r4_extra_active) {
             evict_r4_extra();
             ncx_mem_info(&fb, &tb);
         }
+        while (fb < need_kv + margin && reclaim_idle && reclaim_idle(owner)) ncx_mem_info(&fb, &tb);
         if (fb < need_kv + margin && pool_elastic && !pp_on) {
             shrink_hot_pool_for_kv(need_kv + margin - fb);
         }
         if (!arena.ensure((size_t)tokens)) {
+            while (reclaim_idle && reclaim_idle(owner)) {
+                if (arena.ensure((size_t)tokens)) goto kv_ok_done;
+            }
             if (r4_extra_active) {
                 evict_r4_extra();
                 if (arena.ensure((size_t)tokens)) goto kv_ok_done;
@@ -4903,7 +4919,7 @@ void Engine::reset() {
     trim_slot(0);
 }
 
-void Engine::trim_slot(int i, int keep) {
+void Engine::trim_slot(int i, int keep, bool restore) {
     if (!kv_elastic) return;
     auto& arena = slot_kv(i);
     const size_t before = arena.mapped_bytes();
@@ -4914,7 +4930,7 @@ void Engine::trim_slot(int i, int keep) {
     const size_t after = arena.mapped_bytes();
     if (after == before) return;
     kv_logged = 0;
-    restore_hot_pool_after_kv();
+    if (restore) restore_hot_pool_after_kv();
     std::fprintf(stderr, "[kv] slot %d: unmapped %.3f GiB (mapped now %.3f GiB), hot slots %d\n",
                  i, (before - after) / 1073741824.0, after / 1073741824.0, tier.nhot_active);
 }
@@ -4968,6 +4984,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     pmark("g_in");
 #if !defined(STRATA_USE_HIP)
     if (batch_decode) {
+        if (T < 1 || T > NCX_MAX_SLOTS) std::abort();
         NcGdpRows rows{T, GDP_FUSED};
         static_assert(NCX_MAX_SLOTS <= sizeof(rows.slot) / sizeof(rows.slot[0]));
         std::copy_n(row_slot, T, rows.slot);

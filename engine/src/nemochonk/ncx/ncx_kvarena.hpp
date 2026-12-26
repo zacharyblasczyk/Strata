@@ -30,6 +30,7 @@ public:
     uint8_t* base() const { return nullptr; }
     size_t mapped_bytes() const { return 0; }
     size_t reserved_bytes() const { return 0; }
+    size_t granule() const { return 1; }
     size_t trim_to(size_t) { return 0; }
     size_t grow_to(size_t) { return 0; }
     void release_all() {}
