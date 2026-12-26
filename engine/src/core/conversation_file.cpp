@@ -77,9 +77,10 @@ uint64_t round1(uint64_t acc, uint64_t w) { return rotl(acc + w * P2, 31) * P1; 
 uint64_t load64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 
 // ---- file I/O in aligned 16 MiB blocks.  Linux: O_DIRECT when the filesystem takes it (no page cache, so a
-// 1.2 GB session neither evicts other files nor is charged to the engine's memory cgroup), buffered I/O otherwise
-// (tmpfs, a filesystem that refuses an aligned direct transfer, or STRATA_SESSION_BUFFERED=1).  Windows and other
-// systems: ordinary buffered I/O, same blocks.
+// 1.2 GB session neither evicts other files nor is charged to the engine's memory cgroup), or buffered I/O with
+// POSIX_FADV_DONTNEED after sync/close when O_DIRECT is declined; macOS: F_NOCACHE (keeps writes and reads out
+// of the unified buffer cache without direct-I/O alignment padding); STRATA_SESSION_BUFFERED=1 forces ordinary
+// buffered I/O.  Windows and other systems: ordinary buffered I/O, same blocks.
 constexpr size_t kAlign = 4096, kBlock = 16u << 20;
 #ifdef _WIN32
 struct AlignedFree { void operator()(uint8_t* p) const { _aligned_free(p); } };
@@ -350,6 +351,7 @@ public:
     bool create_new(int dirfd, const std::string& name) {
         fd_ = ::openat(dirfd, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd_ < 0) { kind_ = errno_kind(errno); error_ = std::strerror(errno); return false; }
+        drop_cache_ = !buffered_forced();
         try_direct();
         return true;
     }
@@ -370,6 +372,7 @@ public:
         const int fl = ::fcntl(fd_, F_GETFL);
         if (fl >= 0) ::fcntl(fd_, F_SETFL, fl & ~O_NONBLOCK);
         size = (uint64_t) st.st_size;
+        drop_cache_ = !buffered_forced();
         try_direct();
         return true;
     }
@@ -422,16 +425,22 @@ public:
         return false;
     }
     bool sync() {
-        if (::fsync(fd_) == 0) return true;
+        if (::fsync(fd_) == 0) {
+            drop_page_cache();
+            drop_cache_ = false;
+            return true;
+        }
         kind_ = errno_kind(errno);
         error_ = std::strerror(errno);
         return false;
     }
     bool close() {
         if (fd_ < 0) return true;
+        drop_page_cache();
         const bool ok = ::close(fd_) == 0;
         if (!ok) { kind_ = errno_kind(errno); error_ = std::strerror(errno); }
         fd_ = -1;
+        direct_ = nocache_ = drop_cache_ = false;
         return ok;
     }
     const std::string& error() const { return error_; }
@@ -440,12 +449,26 @@ public:
     // a validation refusal (a link, not a regular file, ...): bad input, not an I/O failure
     bool refused() const { return refused_; }
 private:
-    // O_DIRECT is switched on the open descriptor: a filesystem that refuses it (EINVAL, e.g. tmpfs) keeps buffered
-    // I/O, and the file is never opened twice
+    // F_NOCACHE (macOS) keeps transfers out of the unified buffer cache without direct-I/O alignment padding.
+    // Otherwise O_DIRECT is switched on the open descriptor: a filesystem that refuses it (EINVAL, e.g. tmpfs)
+    // falls back to buffered I/O (with POSIX_FADV_DONTNEED after sync/close), and the file is never opened twice.
     void try_direct() {
-        if (O_DIRECT == 0 || buffered_forced()) return;
+        if (buffered_forced()) return;
+#ifdef F_NOCACHE
+        if (::fcntl(fd_, F_NOCACHE, 1) == 0) {
+            nocache_ = true;
+            return;
+        }
+#endif
+        if (O_DIRECT == 0) return;
         const int fl = ::fcntl(fd_, F_GETFL);
         direct_ = fl >= 0 && ::fcntl(fd_, F_SETFL, fl | O_DIRECT) == 0;
+    }
+    void drop_page_cache() {
+#if defined(POSIX_FADV_DONTNEED)
+        if (fd_ >= 0 && !direct_ && !nocache_ && drop_cache_)
+            (void) ::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
     }
     bool leave_direct() {
         const int fl = ::fcntl(fd_, F_GETFL);
@@ -454,7 +477,7 @@ private:
         return true;
     }
     int fd_ = -1;
-    bool direct_ = false, missing_ = false, refused_ = false;
+    bool direct_ = false, nocache_ = false, drop_cache_ = false, missing_ = false, refused_ = false;
     SessionError kind_ = SessionError::io;
     std::string error_;
 };
