@@ -170,7 +170,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const fitHardware = { ram_gb: pcRam ? Math.max(0, pcRam - keptRam) : pcRam, vram_gb: Math.max(0, (roleCards.length > 1 ? vramOn(effectiveRoles, roleCards) : pcVram) - keptVramOn(chosenCards)) };
     // The fit label's own figures (strata_control/fit_label.py): a unified-memory chip counts only its carve-out beside the RAM (lib/native-fit.ts cardRoomGb).
     const labelHardware0 = { ram_gb: fitHardware.ram_gb, vram_gb: roleCards.length > 1 ? fitHardware.vram_gb : Math.max(0, cardRoomGb(pcGpu ? [pcGpu] : []) - keptVramOn(chosenCards)) };
-    // NemoChonk-Nano-95B-A7B reads pictures on the processor below a 40 GB card and on the card from 40 GB (unified memory counts as 40 GB or more; the Image encoder device menu overrides): the 1.62 GiB reader is counted in RAM or in video memory accordingly
+    // NemoChonk-Nano-95B-A7B reads pictures on the processor below a 24 GB card and on the card from 24 GB (unified memory counts as 24 GB or more; the Image encoder device menu overrides): the 1.62 GiB reader is counted in RAM or in video memory accordingly
     const nemoPictures = isNemoSelected && !!selectedSize?.images && !noReader && vision !== 'no' ? nemochonkPicturesDevice(pcGpu, vision, selectedSize?.nemochonk?.unified) : null;
     // the DMTP5 shard (0.35 GiB VRAM with Fast Partial-MTP) is counted only when drafting is on (Auto follows Control's per-hardware default)
     // Full performance keeps 2 GiB of RAM free, Leave room for my work 20 % (5 to 8 GiB): the only memory held back from the fit (the card is the experts' whole); the reader and the draft shard count at their real sizes
