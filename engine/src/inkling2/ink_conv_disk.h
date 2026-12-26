@@ -15,6 +15,11 @@
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include "ink_pic_reuse.h"
 
 namespace ink2 {
@@ -92,10 +97,13 @@ public:
         const fs::path final_path = fs::path(dir_) / name;
         const fs::path tmp_path = fs::path(dir_) / (std::string(name) + ".tmp");
         make_room(need, final_path, tokens, pics);      // before the write: a file near the cap (a 128K conversation is about 2.4 GB) never needs the folder to hold the old files and the new one at once
+        std::vector<char> iobuf;
         FILE* f = std::fopen(tmp_path.string().c_str(), "wb");
         if (!f) { err = "cannot write " + tmp_path.string(); return false; }
+        set_nocache(f, iobuf);
         bool ok = write_header(f, tokens, pics, payload, payload_bytes);
         ok = ok && (payload_bytes == 0 || std::fwrite(payload, 1, payload_bytes, f) == payload_bytes);
+        if (ok) drop_cache(f, true);
         ok = (std::fclose(f) == 0) && ok;
         std::error_code ec;
         if (!ok) { fs::remove(tmp_path, ec); err = "write failed (disk full?)"; return false; }
@@ -185,6 +193,32 @@ private:
     uint64_t header_bytes(size_t n_tok, size_t n_pic) const {
         return 8 + 4 + 8 + 4 + identity_.size() + 4 + n_tok * 4 + 4 + n_pic * (4 + 4 + 32) + 8 + 8;
     }
+    static void set_nocache(FILE* f, std::vector<char>& iobuf) {
+#if defined(__APPLE__) && defined(F_NOCACHE)
+        const int fd = ::fileno(f);
+        if (fd >= 0) (void) ::fcntl(fd, F_NOCACHE, 1);
+        // Keep stdio refills aligned to a multiple of Apple Silicon's 16 KiB VM page size so the
+        // post-header kernel file offset does not make XNU ignore F_NOCACHE on the payload read.
+        constexpr size_t kIoBufBytes = 64u << 10;
+        iobuf.resize(kIoBufBytes);
+        (void) std::setvbuf(f, iobuf.data(), _IOFBF, iobuf.size());
+#else
+        (void) f; (void) iobuf;
+#endif
+    }
+
+    static void drop_cache(FILE* f, bool flush_written) {
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+        if (std::fflush(f) != 0) return;
+        const int fd = ::fileno(f);
+        if (fd < 0) return;
+        if (flush_written) (void) ::fdatasync(fd);
+        (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#else
+        (void) f; (void) flush_written;
+#endif
+    }
+
     static bool put(FILE* f, const void* p, size_t n) { return std::fwrite(p, 1, n, f) == n; }
     static bool get(FILE* f, void* p, size_t n) { return std::fread(p, 1, n, f) == n; }
 
@@ -202,9 +236,18 @@ private:
 
     /// Reads and checks one file: identity, structure, and with `payload` also the length and hash of the payload. False = refuse (foreign identity counts).
     bool read_header(const std::filesystem::path& p, Entry& e, std::vector<uint8_t>* payload) const {
+        std::vector<char> iobuf;   // outlives `closer` (destroyed after fclose)
         FILE* f = std::fopen(p.string().c_str(), "rb");
         if (!f) return false;
-        struct Close { FILE* f; ~Close() { std::fclose(f); } } closer{f};
+        if (payload != nullptr) set_nocache(f, iobuf);
+        struct Close {
+            FILE* f;
+            bool drop;
+            ~Close() {
+                if (drop) drop_cache(f, false);
+                std::fclose(f);
+            }
+        } closer{f, payload != nullptr};
         char magic[8];
         uint32_t ver = 0, idlen = 0, nt = 0, np = 0;
         uint64_t idh = 0, plen = 0, phash = 0;
