@@ -8,6 +8,7 @@
 
 #include "strata/kernels/q8_tc_exact_w32_contract.hpp"
 #include "strata/program/batch_window_planner.hpp"
+#include "strata/program/serve_execution.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1073,6 +1074,44 @@ void test_w32_ptx_0ulp_simulator() {
 }  // namespace
 
 int main() {
+    {
+        using strata::program::serve_execution;
+        using strata::execution::Kernel;
+        strata::execution::BuiltExecutionPlan plan{};
+        plan.verification = {Kernel::slot_rows, 16};
+        using strata::program::serve_window_rows;
+        using strata::program::serve_kv;
+        using strata::execution::Backend;
+        strata::core::QsaState state{};
+        const auto fp16 = serve_kv(Backend::cuda, &state, false);
+        const auto metal = serve_kv(Backend::metal, nullptr, false);
+        expect(metal == "int8" && !serve_execution(plan, 1, 1, 8, false, "fp16", metal), "reject Metal fallback");
+        expect(!serve_execution(plan, 1, 1, 8, false, "q4_0", fp16), "Q4 is not FP16");
+        expect(!serve_execution(plan, 1, 1, 8, false, "k8v4", fp16), "hybrid is not FP16");
+        state.kv_q4 = true;
+        expect(bool(serve_execution(plan, 1, 1, 8, false, "q4_0", serve_kv(Backend::cuda, &state, false))), "allocated Q4");
+        state.kv_q4 = false;
+        state.kv_int8 = true;
+        expect(serve_kv(Backend::hip, &state, false) == "int8", "INT8 storage");
+        expect(serve_kv(Backend::cuda, &state, true) == "fp8", "FP8 reuses the INT8 layout");
+        expect(!serve_execution(plan, 1, 1, 8, false, "fp16", {}), "missing allocation");
+        const int cap = serve_window_rows(Backend::cuda, 16, 16, true, 8);
+        expect(serve_window_rows(Backend::metal, 8, 16, true, 16) == 8, "Metal kernel ceiling");
+        expect(serve_window_rows(Backend::hip, 16, 32, true, 32) == 32, "HIP planner replaces stock cap");
+        expect(serve_window_rows(Backend::cuda, 16, 16, false, 8) == 16, "disabled planner preserves stock width");
+        const auto waves = serve_execution(plan, 64, 64, cap, true, "fp16", "fp16");
+        expect(waves && waves.decode_rows == 8 && waves.split(), "64 live slots in 8-row groups");
+        expect(!serve_execution(plan, 64, 64, 8, false, "fp16", "fp16"), "no eligible split route");
+        expect(!serve_execution(plan, 4, 3, 16, true, "fp16", "fp16"), "memory fit lost a session");
+        expect(!serve_execution(plan, 4, 1, 16, false, "fp16", "fp16"), "batch fell back to serial");
+        expect(!serve_execution(plan, 65, 65, 8, true, "fp16", "fp16"), "compiled slot limit");
+        expect(serve_execution(plan, 32, 32, 32, true, "fp16", "fp16").decode_rows == 16, "verifier cap");
+        plan.verification = {Kernel::gen, 8};
+        expect(!serve_execution(plan, 2, 2, 8, false, "fp16", "fp16"), "no private rows");
+        expect(bool(serve_execution(plan, 1, 1, 8, false, "fp16", "fp16")), "solo");
+        plan.runtime_policy.memory.kv = strata::memory::KvFormat::Bf16;
+        expect(!serve_execution(plan, 1, 1, 8, false, "fp16", "fp16"), "prepared and allocated KV disagree");
+    }
     test_env_and_caps();
     test_epoch_window_planner();
     test_w32_contract_and_smem();

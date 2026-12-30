@@ -203,6 +203,7 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
 #include "strata/platform/host_limits.hpp"
 #include "strata/program/split_ring.hpp"
 #include "strata/program/batch_window_planner.hpp"
+#include "strata/program/serve_execution.hpp"
 #include "strata/program/prefill_plan.hpp"
 #include "strata/program/draft_kv_plan.hpp"
 #include "strata/program/message_boundary.hpp"
@@ -1554,6 +1555,7 @@ struct Options {
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
     int batch = 0;
+    bool engine_builder = false;
     /// The --batch slots in this many groups pipelined through the stages of a layer split (stage k
     /// runs one group while stage k+1 runs another).  1 = every slot in one window, stage after stage.
     int batch_groups = 1;
@@ -1894,6 +1896,7 @@ void usage() {
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
+                 "  --engine-builder      require the requested --serve slots to fit the final execution plan\n"
                  "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..8\n"
                  "                       normally; --batch-mtp waves more through eight-row windows),\n"
                  "                       each slot with its own session (VRAM like the main one); docs/BATCHING.md\n"
@@ -4932,6 +4935,7 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
+        else if (a == "--engine-builder") o.engine_builder = true;
         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
         else if (a == "--trim-stage-weights") { o.trim_stage_weights = true; o.trim_stage_flag = 1; }
@@ -5421,6 +5425,8 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_GPU_METAL)
     {
+        if (o.engine_builder && !o.kv_given)
+            o.kv = strata::program::serve_kv(strata::execution::Backend::metal, nullptr, false);
         const char* ms = ::strata::program::RuntimeConfig::value("STRATA_METAL_SUFFIX");
         const bool metal_sfx = strata::core::kqp_metal_enabled() && !(ms && ms[0] == '0');
         strata::spec::SuffixDrafter::set_v2_default(metal_sfx);
@@ -6966,6 +6972,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     const auto& resolved_policy = *config;
+    const int requested_sessions = std::max(1, int(o.batch));
+    if (o.engine_builder && (!o.serve || o.batch < 0 || requested_sessions > strata::kernels::kBatchMaxSlots)) {
+        std::fprintf(stderr, "strata generate: --engine-builder requires --serve and at most %d sessions\n",
+                     strata::kernels::kBatchMaxSlots);
+        return 2;
+    }
     strata::execution::CompiledEngine compiled_engine{};
     {
         strata::execution::Backend active_backend = strata::execution::Backend::cuda;
@@ -7097,7 +7109,9 @@ int main(int argc, char** argv) {
         bcfg.schedule = resolved_policy.schedule;
         bcfg.admission = resolved_policy.admission;
         bcfg.drafter.spec = resolved_policy.spec;
-        bcfg.backend_caps = {active_backend, strata::kernels::kVerifyMaxT, std::max(1, int(o.batch)), true, true, 16};
+        bcfg.backend_caps = {active_backend, strata::kernels::kVerifyMaxT,
+                             o.engine_builder ? strata::kernels::kBatchMaxSlots : requested_sessions,
+                             true, true, 16};
         bcfg.budget = {strata::kernels::kVerifyMaxT, 0, 0};
         bcfg.dense_off = resolved_policy.dense_off;
         bcfg.paired_q8 = resolved_policy.paired_q8;
@@ -10955,6 +10969,11 @@ int main(int argc, char** argv) {
 #endif
         return (int) strata::kernels::kVerifyMaxT;
     }();
+    auto planner_window_rows = [&](bool active) {
+        constexpr int compiled = (int) strata::kernels::kVerifyMaxT;
+        const int cap = active ? strata::program::batch_window_planner::configured_window_cap(compiled) : 0;
+        return strata::program::serve_window_rows(compiled_engine.plan.backend, batch_win_cap, compiled, active, cap);
+    };
     auto slots_in_windows = [&](int n) {
         const int cap = batch_win_cap;
         if (batch_mtp || n <= cap) return n;
@@ -11460,6 +11479,28 @@ int main(int argc, char** argv) {
                                  "expert cache would otherwise hold\n", o.batch,
                          (double) bytes0 * o.batch / 1073741824.0);
         }
+    }
+    if (o.engine_builder) {
+        // The allocator has now applied the stage and group constraints.
+        const int allocated = std::max(1, int(o.batch));
+        const bool planner = stages.empty() && strata::program::batch_window_planner::planner_enabled();
+        const bool waves = stages.empty() && (strata::core::halo_q4_active() || strata::core::kqp_parallel_active() ||
+                                              strata::core::kqp_amd_batch());
+        const bool can_split = batch_mtp || o.batch_groups > 1 || planner || waves;
+        const auto& session = o.batch > 0 && !bslot_ss.empty() && !bslot_ss.front().empty()
+                                  ? *bslot_ss.front().front() : ss;
+        const auto* state = session.qsa_states ? &session.qsa_states[session.qsa_primary()] : nullptr;
+        const auto actual_kv = strata::program::serve_kv(compiled_engine.plan.backend, state, strata::kernels::kv_fp8_enabled());
+        const auto schedule = strata::program::serve_execution(compiled_engine.plan, requested_sessions, allocated,
+                                                               planner_window_rows(planner), can_split, o.kv, actual_kv);
+        if (!schedule) {
+            std::fprintf(stderr, "strata generate: EngineBuilder rejected %d sessions (%d fit): %s\n",
+                         requested_sessions, allocated, schedule.error);
+            return 2;
+        }
+        o.batch = schedule.sequences > 1 ? schedule.sequences : 0;
+        std::fprintf(stderr, "strata generate: EngineBuilder: %d sessions, %d decode rows\n",
+                     schedule.sequences, schedule.decode_rows);
     }
     if (batch_direct_slot) {
         const auto post_bds = eval_batch_direct_slot(batch_df2_wanted, batch_mtp);
@@ -25421,11 +25462,7 @@ int main(int argc, char** argv) {
             int A = 0;
             // Wide DFlash2+Suffix batch uses the full kVerifyMaxT window (up to 16, 32, 64, or 128 rows across active slots!)
             const bool planner_active = strata::program::batch_window_planner::planner_enabled() && stages.empty();
-            const int planner_win_cap = planner_active
-                ? strata::program::batch_window_planner::effective_window_cap(
-                      (int) strata::kernels::kVerifyMaxT,
-                      strata::program::batch_window_planner::configured_window_cap((int) strata::kernels::kVerifyMaxT))
-                : batch_win_cap;
+            const int planner_win_cap = planner_window_rows(planner_active);
             int win_cap = batch_df2
                             ? std::min(batch_df2_win_cap, batch_wide_df2 ? (planner_active ? planner_win_cap : (int) strata::kernels::kVerifyMaxT) : batch_max_t())
                             : batch_mtp ? std::min(batch_max_t(), planner_active ? planner_win_cap : (int) strata::kernels::kVerifyMaxT) : planner_win_cap;
