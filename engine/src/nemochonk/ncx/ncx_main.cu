@@ -15,6 +15,7 @@
 #include "strata/core/serve_stop_bound.hpp"
 #include "ncx_arch.hpp"
 #include "ncx_prefill_clamp.hpp"
+#include "ncx_batch_plan.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
@@ -325,7 +326,11 @@ struct QLin {
     bool is_iq() const { return ncx::code_is_gguf_iq(code); }
 };
 
-constexpr int NCX_MAX_SLOTS = 4;
+constexpr int NCX_MAX_SLOTS = ncx::max_request_slots;
+constexpr auto& ncx_family = strata::models::nemochonk::kDescriptor;
+static_assert(ncx_family.moe.hidden_dim == H && ncx_family.moe.latent_dim == LAT && ncx_family.moe.intermediate_dim == IDIM &&
+              ncx_family.moe.num_experts == NEXP && ncx_family.moe.top_k == TOPK && ncx_family.num_residual_streams == R &&
+              ncx_family.vocab_size == VOCAB, "NCX dimensions must match the NemoChonk family descriptor");
 struct GdpState {
     bf16 *q_conv = nullptr, *k_conv = nullptr, *v_conv = nullptr;
     float* ssm = nullptr;
@@ -602,6 +607,7 @@ struct Engine {
     // Admission reads a sequence in prefill_slot. During a decode tick each row
     // belongs to a different sequence, even if its neighbours have just finished.
     int batch_slots = 1, prefill_slot = 0;
+    bool use_engine_builder = false;
     std::function<bool(int)> reclaim_idle;  // installed only during continuous serving
     bool batch_decode = false;
     int row_slot[NCX_MAX_SLOTS]{}, row_pos[NCX_MAX_SLOTS]{};
@@ -2161,8 +2167,40 @@ struct Engine {
 
     // Metadata-only plan of the start VRAM (no GPU needed): trunk + state + scratch + expert tier + CUDA context.
     // Calibrated against the measured READY footprint on the PRO 6000 (see logs-nc-cuda/plan_vs_ready.txt).
-    struct Plan { double ctx_gib = 0, trunk = 0, state = 0, kv_max = 0, scratch = 0, experts = 0, total = 0; bool full = true, elastic_kv = false; int nslots = 0; double budget = 0; };
-    static constexpr int MIN_POOL_SLOTS = 8;
+    struct Plan { double ctx_gib = 0, trunk = 0, state = 0, kv_max = 0, scratch = 0, experts = 0, total = 0; bool full = true, elastic_kv = false; int nslots = 0, slots_at_context = 0; double budget = 0; };
+    static constexpr int MIN_POOL_SLOTS = ncx::min_expert_pool_slots;
+    bool apply_text_plan(const Plan& p, bool growing_kv) {
+        if (!use_engine_builder) return true;
+        if (pack.is_gguf || kv_type != NcKvType::BF16) {
+            std::fprintf(stderr, "ncx: --engine-builder requires a native pack and BF16 KV\n");
+            return false;
+        }
+        constexpr double gib = 1073741824.0;
+        if (!(p.budget > 0 && p.budget < static_cast<double>(SIZE_MAX) / gib && p.total >= 0 && p.total < static_cast<double>(SIZE_MAX) / gib)) {
+            std::fprintf(stderr, "ncx: invalid engine memory estimate\n");
+            return false;
+        }
+        const strata::execution::ExecutionBudget budget{Tmax, size_t(p.budget * gib), size_t(p.total * gib)};
+        const auto experts = static_cast<std::int64_t>(pack.experts.size());
+        if (kv_stream_on || p.elastic_kv != growing_kv) {
+            std::fprintf(stderr, "ncx: cannot allocate the requested GPU KV mode\n");
+            return false;
+        }
+        const auto result = ncx::build_bf16_plan(batch_slots, budget, {experts, p.full, p.slots_at_context}, growing_kv);
+        if (!result) {
+            std::fprintf(stderr, "ncx: EngineBuilder rejected the batch plan (%s)\n", result.reason);
+            return false;
+        }
+        // Bind both the resident sequence count and the placement before weight upload.
+        batch_slots = result.plan.execution.sequences;
+        force_pool_for_elastic_kv = !result.plan.all_resident;
+        std::fprintf(stderr, "[ncx] EngineBuilder: %s, decode width %d, %s BF16 KV, %s experts\n",
+                     result.plan.verification.kernel == strata::execution::Kernel::gen ? "GEN" : "indexed",
+                     result.plan.execution.decode_rows, growing_kv ? "growing" : "fixed",
+                     result.plan.all_resident ? "resident" : "pooled");
+        return true;
+    }
+
     Plan plan(double total_gib, double cap_gib) const {
         Plan p;
         constexpr double GIB = 1073741824.0;
@@ -2232,7 +2270,8 @@ struct Engine {
         sc += (double)std::min(Tmax, idx_tile()) * max_ctx * 4 + (2052.0 + max_ctx) * 4;
         sc += T * NEXP * 4 + T * TOPK * 8 + T * LAT * 2 * 3 + T * LAT * 4 * 2 + T * TOPK * IDIM * 4 + T * TOPK * LAT * 4 + T * TOPK * (8192 + 32 * 4);
         sc += T * H * 2;                              // final_h
-        sc += (double)(want_golden ? std::min(Tmax, 128) : 8) * VOCAB * 4;
+        const bool large_card = arch_ready ? arch.vram_bytes >= (20ull << 30) : total_gib >= 20.0;
+        sc += (double)ncx::logits_rows(Tmax, want_golden, use_engine_builder && large_card) * VOCAB * 4;
         sc += 8.0 * 12288 * 4 + (double)NEXP * 24 + (double)Tmax * TOPK * 4;
 #if !defined(STRATA_USE_HIP)
         const bool will_dp4a = Tmax >= 32 && pp_dp4a_requested(arch_ready && acfg.pp_dp4a);
@@ -2254,12 +2293,16 @@ struct Engine {
         p.budget = budget;
         const double fixed = p.ctx_gib + p.trunk + p.state + p.scratch + vision_gib_plan + mtp_gib_plan;
         const double avail = budget - fixed - acfg.reserve_gib;
-        if (e_total / GIB + 0.0625 <= avail) { p.full = true; p.experts = e_total / GIB; }
+        // Fixed KV is already in state. A FULL load cannot lend memory to growing contexts.
+        const double growth = use_engine_builder && elastic_plan ? p.kv_max : 0.0;
+        if (ncx::full_fits(avail, e_total / GIB, growth)) { p.full = true; p.experts = e_total / GIB; }
         else {
             p.full = false;
             uint32_t mx = 0;
             for (auto& x : pack.experts) mx = std::max(mx, x.bytes);
-            p.nslots = (int)std::min<double>((double)pack.experts.size(), std::max(0.0, avail) * GIB / (double)mx);
+            p.nslots = ncx::pool_capacity(avail, mx, static_cast<int>(pack.experts.size()));
+            // Keep the startup estimate in plan JSON. Use the remaining capacity for admission.
+            if (use_engine_builder) p.slots_at_context = ncx::pool_capacity(avail - growth, mx, p.nslots);
             p.experts = std::max(0.0, avail);  // exact-size slots: the whole budget is pool (see setup_experts)
         }
         p.total = fixed + p.experts;
@@ -2497,7 +2540,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         size_t fb0 = 0, tb0 = 0;
         ncx_mem_info(&fb0, &tb0);
-        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch, vram_cap_gib); ncx::arch_apply_env(acfg); if (g_vram_reserve_mib >= 0 && vram_cap_gib <= 0) acfg.reserve_gib = g_vram_reserve_mib / 1024.0;  /* with --vram-gib the host has already taken the person's reserve out of the cap (card less reserve): counting it again cut the pool 61% on a 5070 (0 slots with vision + 128K) */ ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0;
+        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch, vram_cap_gib); ncx::arch_apply_env(acfg); acfg.reserve_gib = ncx::reserve_gib(acfg.reserve_gib, g_vram_reserve_mib, vram_cap_gib);  /* with --vram-gib the host has already taken the person's reserve out of the cap (card less reserve): counting it again cut the pool 61% on a 5070 (0 slots with vision + 128K) */ ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0;
 #if defined(STRATA_USE_HIP)
             ncx::set_gemm_wmma(acfg.wmma_gemm);
             ncx::set_hip_lds_tb(acfg.hip_lds_tb ? 1 : 0);
@@ -2620,6 +2663,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                              sm120_prefill_on ? "ON" : "off");
             }
         }
+        if (!apply_text_plan(p, kv_elastic)) return false;
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f (kv_max %.2f%s) + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
                      p.state, p.kv_max, p.elastic_kv ? " elastic" : "", p.scratch, p.experts, p.full ? "full" : "pool ", p.full ? "" : std::to_string(p.nslots).c_str(), p.total, p.budget);
@@ -2927,7 +2971,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_idx_scores = dalloc<float>(idx_scores_elems);
     idx_topk_scratch_words = std::max<size_t>((size_t)2052 + (size_t)max_ctx, (size_t)8 * (2048 + 8 + 2 * 256));
     d_idx_topk_scratch = dalloc<uint32_t>(idx_topk_scratch_words);
-    logit_rows = want_golden ? std::min(Tmax, 128) : ((arch.vram_bytes >= (20ull << 30) && Tmax >= 16) ? 16 : 8);
+    logit_rows = ncx::logits_rows(Tmax, want_golden, arch.vram_bytes >= (20ull << 30));
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
     d_xh = dalloc<float>((size_t)8 * 12288);
     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
@@ -2984,6 +3028,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     (void)used0;
     if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }  // upload staging is not part of the steady footprint
     setup_experts();
+    const bool planned_full = !force_pool_for_elastic_kv;
+    if (use_engine_builder && (tier.full != planned_full || (!tier.full && tier.nslots < MIN_POOL_SLOTS))) {
+        std::fprintf(stderr, "ncx: allocated expert placement does not match the builder plan\n");
+        return false;
+    }
     reset();
     size_t fb = 0, tb = 0;
     ncx_mem_info(&fb, &tb);
@@ -8297,7 +8346,7 @@ static int ncx_vmmtest() {
 #include "ncx_pptest.inc"
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+    if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n       ncx serve|plan --model PACK [--parallel 1..4 --kv bf16 --engine-builder] [--kv-grow|--no-kv-grow (serial only)]\n"); return 1; }
     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
         const char* sv = std::getenv("NCX_SCHED");
         const std::string sm = sv ? sv : "auto";
@@ -8338,7 +8387,7 @@ int main(int argc, char** argv) {
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
     bool info_kv = false;
     bool vision_gpu = false;
-    bool kv_arg_set = false;
+    bool kv_arg_set = false, use_engine_builder = false;
     NcKvType kv_arg = NcKvType::BF16;
     int gpus_arg = -1, slots = 1;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
@@ -8363,6 +8412,7 @@ int main(int argc, char** argv) {
                 info_kv = true;
             }
         }
+        else if (a == "--engine-builder") use_engine_builder = true;
         else if (a == "--parallel" || a == "--batch") {
             const auto n = nx();
             if (n.size() != 1 || n[0] < '1' || n[0] > '0' + NCX_MAX_SLOTS) {
@@ -8435,8 +8485,8 @@ int main(int argc, char** argv) {
         }
     }
     // Reject a requested peer before auto discovery can collapse it to a single device.
-    if (slots > 1 && (peer_dev_arg != -1 || peer_pool_arg)) {
-        std::fprintf(stderr, "ncx: --parallel requires a single GPU without peer routing\n");
+    if ((slots > 1 || use_engine_builder) && (peer_dev_arg != -1 || peer_pool_arg)) {
+        std::fprintf(stderr, "ncx: parallel and EngineBuilder modes require a single GPU without peer routing\n");
         return 2;
     }
     if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
@@ -8454,6 +8504,21 @@ int main(int argc, char** argv) {
     }
     if (kv_grow_cli < 0) {
         if (const char* kg = std::getenv("NCX_KV_GROW")) kv_grow_cli = std::atoi(kg) != 0 ? 1 : 0;
+    }
+    if (use_engine_builder) {
+#if defined(STRATA_USE_HIP)
+        std::fprintf(stderr, "ncx: --engine-builder requires the CUDA engine\n");
+        return 2;
+#endif
+        if ((cmd != "serve" && cmd != "plan") || !kv_arg_set || kv_arg != NcKvType::BF16 ||
+            spec_arg > 0 || !dmtp_path.empty() || !vision_pack.empty() || kv_resident_cli > 0) {
+            std::fprintf(stderr, "ncx: --engine-builder requires text serve or plan with --kv bf16 on GPU, without drafting or vision\n");
+            return 2;
+        }
+        // Choose growing KV unless a serial request explicitly selects fixed storage.
+        if (kv_grow_cli < 0) kv_grow_cli = 1;
+        kv_resident_cli = 0;
+        spec_arg = 0;
     }
     // Text batches can borrow larger scratch. Exclusive image GEN cannot,
     // so keep its original chunk boundaries for vision-enabled launches.
@@ -8488,6 +8553,8 @@ int main(int argc, char** argv) {
         if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         pe.max_ctx = ctx;
         pe.batch_slots = slots;
+        pe.use_engine_builder = use_engine_builder;
+        if (use_engine_builder) pe.acfg.reserve_gib = ncx::reserve_gib(pe.acfg.reserve_gib, g_vram_reserve_mib, vram_cap);
         pe.kv_grow_arg = kv_grow_cli;
         if (kv_arg_set) pe.kv_type = kv_arg;
         pe.Tmax = tmax;
@@ -8498,6 +8565,7 @@ int main(int argc, char** argv) {
             pe.mtp_gib_plan = mtp_plan_gib(p_bud, dmtp_path);  // excludes GDP rollback history (counted in want_hist)
         }
         Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
+        if (!pe.apply_text_plan(p, p.elastic_kv)) return 2;
         std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"kv_max_gib\":%.3f,\"kv_elastic\":%s,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
                     p.ctx_gib, p.trunk, p.state, p.kv_max, p.elastic_kv ? "true" : "false", p.scratch, p.experts, p.full ? "full" : "pool", p.nslots, p.total, p.budget);
         return 0;
@@ -8506,6 +8574,7 @@ int main(int argc, char** argv) {
     e.kv_resident_arg = kv_resident_cli;
     e.kv_grow_arg = kv_grow_cli;
     e.batch_slots = slots;
+    e.use_engine_builder = use_engine_builder;
     // A replay captured for one slot would retain its recurrence pointers.
     if (slots > 1) e.use_graph = false;
     if (kv_arg_set) {
